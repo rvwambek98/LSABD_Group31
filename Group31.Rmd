@@ -17,10 +17,12 @@ codebook <- read.csv("/Users/rvwambek/Documents/Ruwe/School/Master_2/Large_Scale
 ## 1. Overview of the data
 ```{r}
 # Are datatypes correctly assigned? 
-# I recommend some datatypes should be changed, for instance: gender (integer to factor), Interview/examination status (int. to fact.)...
+
+dim(NHANES)
 str(NHANES)
 
-# Change for gender
+# I recommend some datatypes should be changed, for instance: gender (integer to factor), Interview/examination status (int. to fact.)...
+## Change for gender
 NHANES$RIAGENDR <- as.factor(NHANES$RIAGENDR)
 
 #basic stats for each column in dataset
@@ -92,4 +94,6 @@ missing_values %>%
   ) +
   theme_minimal()
 ```
+```{r}
 
+```
