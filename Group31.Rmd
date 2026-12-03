@@ -7,10 +7,10 @@ library(tidyverse)
 #Loading in the dataset
 ```{r}
 # Load the NHANES dataset
-NHANES <- read.csv("/Users/rvwambek/Documents/Ruwe/School/Master_2/Large_Scale_Analysis/Group project/NHANES_20212023_merged_filtered.csv")
+NHANES <- read.csv("NHANES_20212023_merged_filtered.csv")
 
 # Load the CodeBook dataset
-codebook <- read.csv("/Users/rvwambek/Documents/Ruwe/School/Master_2/Large_Scale_Analysis/Group project/NHANES_20212023_codebook_filtered.csv", fileEncoding = "Windows-1252", stringsAsFactors = FALSE)
+codebook <- read.csv("NHANES_20212023_codebook_filtered.csv", fileEncoding = "Windows-1252", stringsAsFactors = FALSE)
 ```
 
 # Data Exploration
