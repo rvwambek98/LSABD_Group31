@@ -1,0 +1,729 @@
+---
+title: "DATA EXPLORATION, PREPROCESSING AND QUALITY CONTROL"
+output:
+  html_document:
+    df_print: paged
+---
+# 1. LOAD PACKAGES AND IMPORT DATA
+```{r}
+library(tidyverse)
+# Import the NHANES dataset
+nhanes <- read_csv("NHANES_20212023_merged_filtered.csv")
+# Import the codebook
+codebook <- read_csv("NHANES_20212023_codebook_filtered.csv")
+# Keep a copy of the original dataset
+nhanes_original <- nhanes
+```
+
+# 2. EXPLORE THE DATASET
+```{r}
+# Check the first observations
+head(nhanes)
+# Check dataset dimensions
+dim(nhanes)
+# Number of participants
+nrow(nhanes)
+# Number of variables
+ncol(nhanes)
+# Variable names
+names(nhanes)
+# Check variable names and data types
+str(nhanes)
+# Basic descriptive statistics
+summary(nhanes)
+# Count the different variable types
+table(sapply(nhanes, class))
+# Check the codebook
+head(codebook)
+# Check the number of variables per component
+codebook %>%
+  count(component, sort = TRUE)
+# Variable types
+variable_types <- tibble(
+  variable = names(nhanes),
+  data_type = map_chr(nhanes, ~ class(.x)[1])
+)
+
+variable_types %>%
+  count(data_type)
+```
+
+# 3. MISSING VALUE ANALYSIS
+```{r}
+# Count missing values for each variable
+colSums(is.na(nhanes))
+
+# Calculate missing percentages for each variable
+missing_percentage <- colMeans(is.na(nhanes)) * 100
+
+# Show the 15 variables with the most missing values
+sort(missing_percentage, decreasing = TRUE)[1:15]
+
+# Create a summary of missing values
+missing_summary <- tibble(
+  variable = names(missing_percentage),
+  missing_percentage = as.numeric(missing_percentage)
+) %>%
+  arrange(desc(missing_percentage))
+
+# Visualize the 20 variables with the most missing values
+missing_summary %>%
+  slice_head(n = 20) %>%
+  ggplot(aes(
+    x = reorder(variable, missing_percentage),
+    y = missing_percentage
+  )) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Missing values in NHANES",
+    x = "Variable",
+    y = "Missing values (%)"
+  ) +
+  theme_classic()
+```
+```{r}
+# Count missing values for each variable
+missing_summary <- nhanes %>%
+  summarise(
+    across(
+      everything(),
+      ~ sum(is.na(.x))
+    )
+  ) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "variable",
+    values_to = "missing_count"
+  ) %>%
+  mutate(
+    missing_percentage = missing_count / nrow(nhanes) * 100
+  ) %>%
+  arrange(desc(missing_percentage))
+
+# Display variables with the most missing values
+print(head(missing_summary, 30))
+
+# Overall percentage of missing values
+overall_missing <- mean(is.na(nhanes)) * 100
+
+print(overall_missing)
+
+# Number of variables without missing values
+sum(missing_summary$missing_count == 0)
+
+# Number of variables with more than 50% missing values
+sum(missing_summary$missing_percentage > 50)
+
+# Percentage of missing values per participant
+participant_missing <- nhanes %>%
+  mutate(
+    missing_percentage = rowMeans(is.na(nhanes)) * 100
+  )
+summary(participant_missing$missing_percentage)
+```
+
+# 4. EXPLORE IMPORTANT VARIABLES
+```{r}
+# Select variables relevant to our research question
+nhanes %>%
+  select(
+    RIDAGEYR,
+    RIAGENDR,
+    BMXBMI,
+    BPXOSY1, BPXOSY2, BPXOSY3,
+    BPXODI1, BPXODI2, BPXODI3
+  ) %>%
+  summary()
+
+# Check missing values in the main variables
+nhanes %>%
+  summarise(
+    missing_age = sum(is.na(RIDAGEYR)),
+    missing_BMI = sum(is.na(BMXBMI)),
+    missing_SBP1 = sum(is.na(BPXOSY1)),
+    missing_DBP1 = sum(is.na(BPXODI1)),
+    missing_SBP2 = sum(is.na(BPXOSY2)),
+    missing_DBP2 = sum(is.na(BPXODI2)),
+    missing_SBP3 = sum(is.na(BPXOSY3)),
+    missing_DBP3 = sum(is.na(BPXODI3))
+  )
+```
+
+# 5. EXPLORE VARIABLE DISTRIBUTIONS
+```{r}
+# Age distribution
+nhanes %>%
+  ggplot(aes(x = RIDAGEYR)) +
+  geom_histogram(
+    bins = 30,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  labs(
+    title = "Age distribution",
+    x = "Age (years)",
+    y = "Number of participants"
+  ) +
+  theme_classic()
+
+# BMI distribution
+nhanes %>%
+  ggplot(aes(x = BMXBMI)) +
+  geom_histogram(
+    bins = 40,
+    fill = "darkseagreen",
+    color = "white"
+  ) +
+  labs(
+    title = "BMI distribution",
+    x = "BMI",
+    y = "Number of participants"
+  ) +
+  theme_classic()
+# Transform the data into long format
+bp_long <- nhanes %>%
+  select(
+    SEQN,
+    BPXOSY1, BPXOSY2, BPXOSY3,
+    BPXODI1, BPXODI2, BPXODI3
+  ) %>%
+  pivot_longer(
+    cols = -SEQN,
+    names_to = "measurement",
+    values_to = "blood_pressure"
+  )
+
+# Create six histograms
+bp_long %>%
+  ggplot(aes(x = blood_pressure)) +
+  geom_histogram(
+    bins = 40,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  facet_wrap(~measurement, scales = "free") +
+  labs(
+    title = "Distribution of blood pressure measurements",
+    x = "Blood pressure (mmHg)",
+    y = "Number of participants"
+  ) +
+  theme_classic()
+# DESCRIPTIVE STATISTICS FOR ALL SIX MEASUREMENTS
+bp_long %>%
+  group_by(measurement) %>%
+  summarise(
+    n = sum(!is.na(blood_pressure)),
+    mean = mean(blood_pressure, na.rm = TRUE),
+    median = median(blood_pressure, na.rm = TRUE),
+    SD = sd(blood_pressure, na.rm = TRUE),
+    minimum = min(blood_pressure, na.rm = TRUE),
+    maximum = max(blood_pressure, na.rm = TRUE)
+  )
+```
+
+# 6. INVESTIGATE MISSING VALUES
+```{r}
+# Create age groups 
+nhanes %>%
+  mutate(
+    age_group = cut(
+      RIDAGEYR,
+      breaks = c(-1, 17, 39, 59, 80),
+      labels = c("0-17", "18-39", "40-59", "60-80")
+    )
+  ) %>%
+  group_by(age_group) %>%
+  summarise(
+    participants = n(),
+
+    missing_BMI = sum(is.na(BMXBMI)),
+    missing_BMI_percentage =
+      mean(is.na(BMXBMI)) * 100,
+
+    missing_SBP1 = sum(is.na(BPXOSY1)),
+    missing_SBP1_percentage =
+      mean(is.na(BPXOSY1)) * 100,
+
+    missing_SBP2 = sum(is.na(BPXOSY2)),
+    missing_SBP2_percentage =
+      mean(is.na(BPXOSY2)) * 100,
+
+    missing_SBP3 = sum(is.na(BPXOSY3)),
+    missing_SBP3_percentage =
+      mean(is.na(BPXOSY3)) * 100,
+
+    missing_DBP1 = sum(is.na(BPXODI1)),
+    missing_DBP1_percentage =
+      mean(is.na(BPXODI1)) * 100,
+
+    missing_DBP2 = sum(is.na(BPXODI2)),
+    missing_DBP2_percentage =
+      mean(is.na(BPXODI2)) * 100,
+
+    missing_DBP3 = sum(is.na(BPXODI3)),
+    missing_DBP3_percentage =
+      mean(is.na(BPXODI3)) * 100
+  )
+
+# Missing values according to gender
+nhanes %>%
+  group_by(RIAGENDR) %>%
+  summarise(
+    participants = n(),
+
+    missing_BMI =
+      mean(is.na(BMXBMI)) * 100,
+
+    missing_SBP1 =
+      mean(is.na(BPXOSY1)) * 100,
+
+    missing_SBP2 =
+      mean(is.na(BPXOSY2)) * 100,
+
+    missing_SBP3 =
+      mean(is.na(BPXOSY3)) * 100,
+
+    missing_DBP1 =
+      mean(is.na(BPXODI1)) * 100,
+
+    missing_DBP2 =
+      mean(is.na(BPXODI2)) * 100,
+
+    missing_DBP3 =
+      mean(is.na(BPXODI3)) * 100
+  )
+
+# Check whether systolic and diastolic missingness overlaps 
+# First measurement
+table(
+  systolic_missing = is.na(nhanes$BPXOSY1),
+  diastolic_missing = is.na(nhanes$BPXODI1)
+)
+# Second measurement
+table(
+  systolic_missing = is.na(nhanes$BPXOSY2),
+  diastolic_missing = is.na(nhanes$BPXODI2)
+)
+# Third measurement
+table(
+  systolic_missing = is.na(nhanes$BPXOSY3),
+  diastolic_missing = is.na(nhanes$BPXODI3)
+)
+```
+
+# 7. CHECK DUPLICATES
+```{r}
+# Check duplicated participant IDs
+sum(duplicated(nhanes$SEQN))
+
+# Check missing participant IDs
+sum(is.na(nhanes$SEQN))
+
+# Number of unique participants
+n_distinct(nhanes$SEQN)
+```
+
+# 8. OUTLIER DETECTION
+```{r}
+# BMI: calculate IQR limits
+Q1 <- quantile(nhanes$BMXBMI, 0.25, na.rm = TRUE)
+Q3 <- quantile(nhanes$BMXBMI, 0.75, na.rm = TRUE)
+
+IQR_BMI <- IQR(nhanes$BMXBMI, na.rm = TRUE)
+
+lower_BMI <- Q1 - 1.5 * IQR_BMI
+upper_BMI <- Q3 + 1.5 * IQR_BMI
+
+# Count potential BMI outliers
+sum(
+  nhanes$BMXBMI < lower_BMI |
+  nhanes$BMXBMI > upper_BMI,
+  na.rm = TRUE
+)
+
+# BMI boxplot
+nhanes %>%
+  ggplot(aes(y = BMXBMI)) +
+  geom_boxplot(fill = "darkseagreen") +
+  labs(
+    title = "Potential BMI outliers",
+    y = "BMI"
+  ) +
+  theme_classic()
+
+# OUTLIER DETECTION: ALL BLOOD PRESSURE MEASUREMENTS
+# Calculate IQR limits for systolic measurement 1
+Q1 <- quantile(nhanes$BPXOSY1, 0.25, na.rm = TRUE)
+Q3 <- quantile(nhanes$BPXOSY1, 0.75, na.rm = TRUE)
+IQR_SBP1 <- IQR(nhanes$BPXOSY1, na.rm = TRUE)
+
+lower_SBP1 <- Q1 - 1.5 * IQR_SBP1
+upper_SBP1 <- Q3 + 1.5 * IQR_SBP1
+
+# Count potential outliers
+sum(
+  nhanes$BPXOSY1 < lower_SBP1 |
+  nhanes$BPXOSY1 > upper_SBP1,
+  na.rm = TRUE
+)
+
+# Calculate IQR limits for systolic measurement 2
+Q1 <- quantile(nhanes$BPXOSY2, 0.25, na.rm = TRUE)
+Q3 <- quantile(nhanes$BPXOSY2, 0.75, na.rm = TRUE)
+IQR_SBP2 <- IQR(nhanes$BPXOSY2, na.rm = TRUE)
+
+lower_SBP2 <- Q1 - 1.5 * IQR_SBP2
+upper_SBP2 <- Q3 + 1.5 * IQR_SBP2
+
+sum(
+  nhanes$BPXOSY2 < lower_SBP2 |
+  nhanes$BPXOSY2 > upper_SBP2,
+  na.rm = TRUE
+)
+
+# Calculate IQR limits for systolic measurement 3
+Q1 <- quantile(nhanes$BPXOSY3, 0.25, na.rm = TRUE)
+Q3 <- quantile(nhanes$BPXOSY3, 0.75, na.rm = TRUE)
+IQR_SBP3 <- IQR(nhanes$BPXOSY3, na.rm = TRUE)
+
+lower_SBP3 <- Q1 - 1.5 * IQR_SBP3
+upper_SBP3 <- Q3 + 1.5 * IQR_SBP3
+
+sum(
+  nhanes$BPXOSY3 < lower_SBP3 |
+  nhanes$BPXOSY3 > upper_SBP3,
+  na.rm = TRUE
+)
+
+# Repeat for diastolic measurements
+# Diastolic measurement 1
+Q1 <- quantile(nhanes$BPXODI1, 0.25, na.rm = TRUE)
+Q3 <- quantile(nhanes$BPXODI1, 0.75, na.rm = TRUE)
+IQR_DBP1 <- IQR(nhanes$BPXODI1, na.rm = TRUE)
+
+lower_DBP1 <- Q1 - 1.5 * IQR_DBP1
+upper_DBP1 <- Q3 + 1.5 * IQR_DBP1
+
+sum(
+  nhanes$BPXODI1 < lower_DBP1 |
+  nhanes$BPXODI1 > upper_DBP1,
+  na.rm = TRUE
+)
+
+# Diastolic measurement 2
+Q1 <- quantile(nhanes$BPXODI2, 0.25, na.rm = TRUE)
+Q3 <- quantile(nhanes$BPXODI2, 0.75, na.rm = TRUE)
+IQR_DBP2 <- IQR(nhanes$BPXODI2, na.rm = TRUE)
+
+lower_DBP2 <- Q1 - 1.5 * IQR_DBP2
+upper_DBP2 <- Q3 + 1.5 * IQR_DBP2
+
+sum(
+  nhanes$BPXODI2 < lower_DBP2 |
+  nhanes$BPXODI2 > upper_DBP2,
+  na.rm = TRUE
+)
+
+# Diastolic measurement 3
+Q1 <- quantile(nhanes$BPXODI3, 0.25, na.rm = TRUE)
+Q3 <- quantile(nhanes$BPXODI3, 0.75, na.rm = TRUE)
+IQR_DBP3 <- IQR(nhanes$BPXODI3, na.rm = TRUE)
+
+lower_DBP3 <- Q1 - 1.5 * IQR_DBP3
+upper_DBP3 <- Q3 + 1.5 * IQR_DBP3
+
+sum(
+  nhanes$BPXODI3 < lower_DBP3 |
+  nhanes$BPXODI3 > upper_DBP3,
+  na.rm = TRUE
+)
+
+# BOXPLOTS OF ALL SIX BLOOD PRESSURE MEASUREMENTS
+bp_long %>%
+  ggplot(aes(x = measurement, y = blood_pressure)) +
+  geom_boxplot(fill = "steelblue") +
+  facet_wrap(~measurement, scales = "free") +
+  labs(
+    title = "Potential outliers in blood pressure measurements",
+    x = "Measurement",
+    y = "Blood pressure (mmHg)"
+  ) +
+  theme_classic()
+
+# CHECK BROAD PLAUSIBILITY LIMITS
+nhanes %>%
+  summarise(
+    BMI_below_10 = sum(BMXBMI < 10, na.rm = TRUE),
+    BMI_above_80 = sum(BMXBMI > 80, na.rm = TRUE),
+
+    SBP1_below_50 = sum(BPXOSY1 < 50, na.rm = TRUE),
+    SBP1_above_250 = sum(BPXOSY1 > 250, na.rm = TRUE),
+
+    SBP2_below_50 = sum(BPXOSY2 < 50, na.rm = TRUE),
+    SBP2_above_250 = sum(BPXOSY2 > 250, na.rm = TRUE),
+
+    SBP3_below_50 = sum(BPXOSY3 < 50, na.rm = TRUE),
+    SBP3_above_250 = sum(BPXOSY3 > 250, na.rm = TRUE),
+
+    DBP1_below_30 = sum(BPXODI1 < 30, na.rm = TRUE),
+    DBP1_above_150 = sum(BPXODI1 > 150, na.rm = TRUE),
+
+    DBP2_below_30 = sum(BPXODI2 < 30, na.rm = TRUE),
+    DBP2_above_150 = sum(BPXODI2 > 150, na.rm = TRUE),
+
+    DBP3_below_30 = sum(BPXODI3 < 30, na.rm = TRUE),
+    DBP3_above_150 = sum(BPXODI3 > 150, na.rm = TRUE)
+  )
+
+# Potential outliers are retained because
+# extreme values are not automatically measurement errors.
+```
+# 9. EXPLORE CATEGORICAL VARIABLES
+```{r}
+# Gender
+table(nhanes$RIAGENDR, useNA = "ifany")
+
+# Race/ethnicity
+table(nhanes$RIDRETH1, useNA = "ifany")
+
+# Education
+table(nhanes$DMDEDUC2, useNA = "ifany")
+
+# Alcohol consumption
+table(nhanes$ALQ111, useNA = "ifany")
+
+```
+# 10. Preprocess categorical variables
+```{r}
+nhanes_clean <- nhanes
+```
+```{r}
+nhanes_clean <- nhanes_clean %>%
+  mutate(
+    RIAGENDR = factor(RIAGENDR,
+                      levels = c(1, 2),
+                      labels = c("Male", "Female")),
+
+    RIDRETH1 = factor(RIDRETH1,
+                      levels = c(1, 2, 3, 4, 5),
+                      labels = c("Mexican American",
+                                 "Other Hispanic",
+                                 "Non-Hispanic White",
+                                 "Non-Hispanic Black",
+                                 "Other Race")),
+
+    DMDEDUC2 = na_if(DMDEDUC2, 9),
+    DMDEDUC2 = factor(DMDEDUC2),
+
+    ALQ111 = na_if(ALQ111, 9),
+    ALQ111 = factor(ALQ111,
+                    levels = c(1, 2),
+                    labels = c("Yes", "No"))
+  )
+```
+```{r}
+# Check the categorical variables after preprocessing
+
+table(nhanes_clean$RIAGENDR, useNA = "ifany")
+
+table(nhanes_clean$RIDRETH1, useNA = "ifany")
+
+table(nhanes_clean$DMDEDUC2, useNA = "ifany")
+
+table(nhanes_clean$ALQ111, useNA = "ifany")
+
+# Check the data types of the categorical variables
+str(nhanes_clean %>%
+      select(RIAGENDR, RIDRETH1, DMDEDUC2, ALQ111))
+# Count missing values in the categorical variables
+colSums(is.na(nhanes_clean %>%
+                select(RIAGENDR, RIDRETH1, DMDEDUC2, ALQ111)))
+```
+```{r}
+# 11. Calculate mean blood pressure
+
+# Count the number of available systolic and diastolic measurements
+nhanes_clean <- nhanes_clean %>%
+  mutate(
+    SBP_n = rowSums(!is.na(select(., BPXOSY1, BPXOSY2, BPXOSY3))),
+    DBP_n = rowSums(!is.na(select(., BPXODI1, BPXODI2, BPXODI3)))
+  )
+# Calculate mean systolic and diastolic blood pressure
+# Only calculate the mean when at least two measurements are available
+nhanes_clean <- nhanes_clean %>%
+  mutate(
+    SBP_mean = ifelse(
+      SBP_n >= 2,
+      rowMeans(select(., BPXOSY1, BPXOSY2, BPXOSY3), na.rm = TRUE),
+      NA_real_
+    ),
+
+    DBP_mean = ifelse(
+      DBP_n >= 2,
+      rowMeans(select(., BPXODI1, BPXODI2, BPXODI3), na.rm = TRUE),
+      NA_real_
+    )
+  )
+# Check the number of available blood pressure measurements
+table(nhanes_clean$SBP_n)
+
+table(nhanes_clean$DBP_n)
+
+
+# Check the number of missing values in the new mean variables
+colSums(is.na(nhanes_clean %>%
+                select(SBP_mean, DBP_mean)))
+
+
+# Summary statistics of mean blood pressure
+summary(nhanes_clean %>%
+          select(SBP_mean, DBP_mean))
+```
+# 12. Quality control of mean blood pressure
+```{r}
+# Histogram of mean systolic blood pressure
+ggplot(nhanes_clean, aes(x = SBP_mean)) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "black") +
+  labs(
+    title = "Distribution of mean systolic blood pressure",
+    x = "Mean systolic blood pressure (mmHg)",
+    y = "Frequency"
+  ) +
+  theme_classic()
+
+
+# Histogram of mean diastolic blood pressure
+ggplot(nhanes_clean, aes(x = DBP_mean)) +
+  geom_histogram(bins = 30, fill = "darkseagreen", color = "black") +
+  labs(
+    title = "Distribution of mean diastolic blood pressure",
+    x = "Mean diastolic blood pressure (mmHg)",
+    y = "Frequency"
+  ) +
+  theme_classic()
+# Boxplot of mean systolic blood pressure
+ggplot(nhanes_clean, aes(y = SBP_mean)) +
+  geom_boxplot(fill = "steelblue") +
+  labs(
+    title = "Boxplot of mean systolic blood pressure",
+    y = "Mean systolic blood pressure (mmHg)"
+  ) +
+  theme_classic()
+
+
+# Boxplot of mean diastolic blood pressure
+ggplot(nhanes_clean, aes(y = DBP_mean)) +
+  geom_boxplot(fill = "darkseagreen") +
+  labs(
+    title = "Boxplot of mean diastolic blood pressure",
+    y = "Mean diastolic blood pressure (mmHg)"
+  ) +
+  theme_classic()
+# Calculate IQR limits for mean systolic blood pressure
+SBP_Q1 <- quantile(nhanes_clean$SBP_mean, 0.25, na.rm = TRUE)
+SBP_Q3 <- quantile(nhanes_clean$SBP_mean, 0.75, na.rm = TRUE)
+SBP_IQR <- IQR(nhanes_clean$SBP_mean, na.rm = TRUE)
+
+SBP_lower <- SBP_Q1 - 1.5 * SBP_IQR
+SBP_upper <- SBP_Q3 + 1.5 * SBP_IQR
+
+# Count potential systolic outliers
+sum(nhanes_clean$SBP_mean < SBP_lower |
+      nhanes_clean$SBP_mean > SBP_upper, na.rm = TRUE)
+
+
+# Calculate IQR limits for mean diastolic blood pressure
+DBP_Q1 <- quantile(nhanes_clean$DBP_mean, 0.25, na.rm = TRUE)
+DBP_Q3 <- quantile(nhanes_clean$DBP_mean, 0.75, na.rm = TRUE)
+DBP_IQR <- IQR(nhanes_clean$DBP_mean, na.rm = TRUE)
+
+DBP_lower <- DBP_Q1 - 1.5 * DBP_IQR
+DBP_upper <- DBP_Q3 + 1.5 * DBP_IQR
+
+# Count potential diastolic outliers
+sum(nhanes_clean$DBP_mean < DBP_lower |
+      nhanes_clean$DBP_mean > DBP_upper, na.rm = TRUE)
+# Check potentially implausible mean blood pressure values
+
+# Systolic blood pressure
+sum(nhanes_clean$SBP_mean < 50 |
+      nhanes_clean$SBP_mean > 250, na.rm = TRUE)
+
+# Diastolic blood pressure
+sum(nhanes_clean$DBP_mean < 30 |
+      nhanes_clean$DBP_mean > 150, na.rm = TRUE)
+```
+# 13. Check survey design variables
+```{r}
+# Select the survey design variables
+survey_variables <- nhanes_clean %>%
+  select(SDMVSTRA, SDMVPSU, WTINT2YR, WTMEC2YR)
+# Check the data types
+str(survey_variables)
+# Count missing values
+colSums(is.na(survey_variables))
+# Check the number of unique strata and PSU
+length(unique(nhanes_clean$SDMVSTRA))
+length(unique(nhanes_clean$SDMVPSU))
+# Check the combinations of strata and PSU
+table(nhanes_clean$SDMVSTRA, nhanes_clean$SDMVPSU)
+# Summary statistics of the sampling weights
+summary(nhanes_clean$WTINT2YR)
+summary(nhanes_clean$WTMEC2YR)
+# Count zero values in sampling weights
+sum(nhanes_clean$WTINT2YR == 0, na.rm = TRUE)
+sum(nhanes_clean$WTMEC2YR == 0, na.rm = TRUE)
+```
+# 14. Create the final preprocessed dataset
+```{r}
+# Check whether all important variables are present
+nhanes_clean %>%
+  select(
+    RIDAGEYR, RIAGENDR, RIDRETH1, DMDEDUC2, ALQ111,
+    BMXBMI,
+    BPXOSY1, BPXOSY2, BPXOSY3,
+    BPXODI1, BPXODI2, BPXODI3,
+    SBP_n, DBP_n, SBP_mean, DBP_mean,
+    SDMVSTRA, SDMVPSU, WTINT2YR, WTMEC2YR
+  ) %>%
+  head()
+```
+```{r}
+# Check the dimensions of the final dataset
+dim(nhanes_clean)
+# Check the structure of the final dataset
+str(nhanes_clean)
+
+# Check missing values in the main research variables
+colSums(is.na(nhanes_clean %>%
+                select(RIDAGEYR, RIAGENDR, BMXBMI,
+                       SBP_mean, DBP_mean)))
+```
+```{r}
+# Save the final preprocessed dataset
+#write_csv(nhanes_clean, "NHANES_preprocessed.csv")
+```
+```{r}
+# The research question focuses on US adults.
+# Therefore, participants younger than 20 years are excluded
+# from the final analysis dataset.
+nhanes_adults <- nhanes_clean %>%
+  filter(RIDAGEYR >= 20)
+# Check the age distribution
+summary(nhanes_adults$RIDAGEYR)
+# Check the number of participants
+nrow(nhanes_adults)
+# Check the number of missing values in the main research variables
+colSums(is.na(nhanes_adults[, c(
+  "BMXBMI",
+  "SBP_mean",
+  "DBP_mean",
+  "RIDAGEYR",
+  "RIAGENDR"
+)]))
+```
+```{r}
+# Save the adult dataset for further analysis
+#write.csv(nhanes_adults,"NHANES_adults_preprocessed.csv",row.names = FALSE)
+```
