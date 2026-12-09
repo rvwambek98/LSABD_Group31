@@ -40,9 +40,7 @@ missing_table <- rbind(
 )
 
 missing_table
-```
 
-```{r}
 #visualisation of missing data per variable
 par(mar = c(7, 4, 3, 1))
 bp <- barplot(pct_missing,
@@ -52,6 +50,10 @@ bp <- barplot(pct_missing,
               ylab = "Missing (%)",
               main = "Missing data per variable")
 text(bp, pct_missing, labels = paste0(pct_missing, "%"), pos = 3, cex = 0.8)
+```
+
+```{r}
+
 ```
 
 ```{r}

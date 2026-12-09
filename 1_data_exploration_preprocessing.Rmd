@@ -6,11 +6,13 @@ output:
 ---
 # 1. LOAD PACKAGES AND IMPORT DATA
 ```{r}
+install.packages("survey")
 library(tidyverse)
+library(survey)
 # Import the NHANES dataset
 nhanes <- read_csv("NHANES_20212023_merged_filtered.csv")
 # Import the codebook
-codebook <- read_csv("NHANES_20212023_codebook_filtered.csv")
+codebook <- read.csv("NHANES_20212023_codebook_filtered.csv", fileEncoding = "Windows-1252", stringsAsFactors = FALSE)
 # Keep a copy of the original dataset
 nhanes_original <- nhanes
 ```
@@ -513,15 +515,21 @@ nhanes_clean <- nhanes_clean %>%
                                  "Non-Hispanic Black",
                                  "Other Race")),
 
-    DMDEDUC2 = na_if(DMDEDUC2, 9),
-    DMDEDUC2 = factor(DMDEDUC2),
+    DMDEDUC2 = na_if(na_if(DMDEDUC2, 7), 9),
+    DMDEDUC2 = factor(DMDEDUC2, 
+                      levels = 1:5,
+                      labels = c("<9th grade", "9-11th grade",
+                                 "High school/GED", "Some college/AA",
+                                 "College graduate or above"),
+                      ordered = TRUE),
 
-    ALQ111 = na_if(ALQ111, 9),
+    ALQ111 = na_if(na_if(ALQ111, 7), 9),
     ALQ111 = factor(ALQ111,
                     levels = c(1, 2),
                     labels = c("Yes", "No"))
   )
 ```
+
 ```{r}
 # Check the categorical variables after preprocessing
 
@@ -540,9 +548,9 @@ str(nhanes_clean %>%
 colSums(is.na(nhanes_clean %>%
                 select(RIAGENDR, RIDRETH1, DMDEDUC2, ALQ111)))
 ```
-```{r}
-# 11. Calculate mean blood pressure
 
+# 11. Calculate mean blood pressure
+```{r}
 # Count the number of available systolic and diastolic measurements
 nhanes_clean <- nhanes_clean %>%
   mutate(
@@ -723,6 +731,19 @@ colSums(is.na(nhanes_adults[, c(
   "RIAGENDR"
 )]))
 ```
+
+```{r}
+des <- svydesign(
+  id      = ~SDMVPSU,
+  strata  = ~SDMVSTRA,
+  weights = ~WTMEC2YR,
+  nest    = TRUE,
+  data    = nhanes_clean %>% filter(!is.na(WTMEC2YR), WTMEC2YR > 0)
+)
+
+des_adults <- subset(des, RIDAGEYR >= 20)
+```
+
 ```{r}
 # Save the adult dataset for further analysis
 #write.csv(nhanes_adults,"NHANES_adults_preprocessed.csv",row.names = FALSE)
