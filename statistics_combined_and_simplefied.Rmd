@@ -1,0 +1,391 @@
+---
+title: "Association between BMI and systolic blood pressure"
+output: html_notebook
+---
+
+This is an [R Markdown](http://rmarkdown.rstudio.com) Notebook. When you execute code within the notebook, the results appear beneath the code. 
+
+Try executing this chunk by clicking the *Run* button within the chunk or by placing your cursor inside it and pressing *Ctrl+Shift+Enter*. 
+
+
+# Research question and hypothesis
+
+**Research question:**
+
+To what extent is BMI associated with systolic blood pressure in adults in the United States, after adjusting for age, sex, ethnicity, educational level, and alcohol consumption history?
+
+**Hypothesis (H1):** A higher BMI is associated with higher systolic blood pressure after adjustment for age, sex, ethnicity, educational level, and alcohol consumption history.
+
+**Null hypothesis (H0):** There is no association between BMI and systolic blood pressure after adjustment for the included variables.
+
+This is an observational, cross-sectional analysis. Associations must not be interpreted as causal effects.
+
+# 1. Setup and data loading
+
+```{r setup}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center"
+)
+
+library(tidyverse)
+library(survey)
+library(knitr)
+
+options(survey.lonely.psu = "adjust")
+
+if (file.exists("NHANES_preprocessed.rds")) {
+  nhanes_raw <- readRDS("NHANES_preprocessed.rds")
+} else if (file.exists("NHANES_adults_preprocessed.csv")) {
+  nhanes_raw <- read_csv(
+    "NHANES_adults_preprocessed.csv",
+    show_col_types = FALSE
+  )
+} else {
+  stop("Data file not found.")
+}
+
+glimpse(nhanes_raw)
+```
+
+# 2. Data preparation
+
+The outcome variable is systolic blood pressure (`SBP_mean`). BMI is the main explanatory variable. Age, sex, ethnicity, education, and alcohol consumption history are included as adjustment variables.
+
+```{r data-preparation}
+
+required_vars <- c(
+  "BMXBMI",
+  "SBP_mean",
+  "RIDAGEYR",
+  "RIAGENDR",
+  "RIDRETH1",
+  "DMDEDUC2",
+  "ALQ111",
+  "SDMVSTRA",
+  "SDMVPSU",
+  "WTMEC2YR"
+)
+
+missing_vars <- setdiff(required_vars, names(nhanes_raw))
+
+if (length(missing_vars) > 0) {
+  stop(
+    "Required variables are missing: ",
+    paste(missing_vars, collapse = ", ")
+  )
+}
+
+numeric_vars <- required_vars
+
+nhanes_raw <- nhanes_raw %>%
+  mutate(
+    across(
+      all_of(numeric_vars),
+      ~ suppressWarnings(as.numeric(as.character(.x)))
+    )
+  )
+
+nhanes_an <- nhanes_raw %>%
+  filter(
+    RIDAGEYR >= 20,
+    !is.na(WTMEC2YR),
+    WTMEC2YR > 0
+  ) %>%
+  mutate(
+    bmi5 = (BMXBMI - 25) / 5,
+    age_c = (RIDAGEYR - 50) / 10,
+
+    RIAGENDR = factor(
+      RIAGENDR,
+      levels = c(1, 2),
+      labels = c("Male", "Female")
+    ),
+
+    RIDRETH1 = factor(
+      RIDRETH1,
+      levels = 1:5,
+      labels = c(
+        "Mexican American",
+        "Other Hispanic",
+        "Non-Hispanic White",
+        "Non-Hispanic Black",
+        "Other race"
+      )
+    ),
+
+    DMDEDUC2 = na_if(DMDEDUC2, 7),
+    DMDEDUC2 = na_if(DMDEDUC2, 9),
+
+    DMDEDUC2 = factor(
+      DMDEDUC2,
+      levels = 1:5,
+      labels = c(
+        "Less than 9th grade",
+        "9-11th grade",
+        "High school/GED",
+        "Some college/AA",
+        "College graduate"
+      )
+    ),
+
+    ALQ111 = na_if(ALQ111, 7),
+    ALQ111 = na_if(ALQ111, 9),
+
+    ALQ111 = factor(
+      ALQ111,
+      levels = c(1, 2),
+      labels = c("Yes", "No")
+    )
+  )
+
+cat("Number of adults:", nrow(nhanes_an), "\n")
+```
+
+# 3. Missing values and analysis sample
+
+Only participants with complete data for the variables in the model are included.
+
+```{r missing-values}
+
+analysis_vars <- c(
+  "BMXBMI",
+  "SBP_mean",
+  "age_c",
+  "RIAGENDR",
+  "RIDRETH1",
+  "DMDEDUC2",
+  "ALQ111"
+)
+
+dat_s <- nhanes_an %>%
+  filter(
+    complete.cases(
+      across(all_of(analysis_vars))
+    )
+  ) %>%
+  mutate(
+    across(
+      c(RIAGENDR, RIDRETH1, DMDEDUC2, ALQ111),
+      droplevels
+    )
+  )
+
+if (nrow(dat_s) == 0) {
+  stop("No complete cases are available.")
+}
+
+cat("Number of participants in the analysis:", nrow(dat_s), "\n")
+```
+
+# 4. Descriptive statistics
+
+First, descriptive statistics are calculated to understand the study population.
+
+```{r descriptives}
+
+descriptive_stats <- dat_s %>%
+  summarise(
+    Number_of_participants = n(),
+    Mean_BMI = mean(BMXBMI),
+    SD_BMI = sd(BMXBMI),
+    Mean_SBP = mean(SBP_mean),
+    SD_SBP = sd(SBP_mean),
+    Mean_age = mean(RIDAGEYR),
+    SD_age = sd(RIDAGEYR)
+  )
+
+kable(
+  descriptive_stats,
+  digits = 2,
+  caption = "Descriptive statistics of the study population"
+)
+
+```
+
+# 5. Visualization
+
+The relationship between BMI and systolic blood pressure is visualized using a scatterplot.
+
+```{r visualization}
+
+ggplot(dat_s, aes(x = BMXBMI, y = SBP_mean)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(
+    method = "lm",
+    se = TRUE,
+    color = "red"
+  ) +
+  labs(
+    title = "BMI and systolic blood pressure",
+    x = "BMI (kg/m²)",
+    y = "Systolic blood pressure (mmHg)"
+  ) +
+  theme_classic()
+
+```
+
+# 6. Survey-weighted multivariable regression
+
+NHANES uses a complex sampling design. Therefore, survey weights, strata, and primary sampling units are included in the analysis.
+
+The regression model adjusts for age, sex, ethnicity, educational level, and alcohol consumption history.
+
+```{r regression-model}
+
+des <- svydesign(
+  id = ~SDMVPSU,
+  strata = ~SDMVSTRA,
+  weights = ~WTMEC2YR,
+  nest = TRUE,
+  data = nhanes_an
+)
+
+des_s <- subset(
+  des,
+  complete.cases(
+    nhanes_an[, analysis_vars, drop = FALSE]
+  )
+)
+
+model_sbp <- svyglm(
+  SBP_mean ~ bmi5 + age_c + RIAGENDR +
+    RIDRETH1 + DMDEDUC2 + ALQ111,
+  design = des_s
+)
+
+summary(model_sbp)
+
+```
+
+# 7. Main result
+
+The BMI coefficient represents the adjusted difference in systolic blood pressure associated with a 5 kg/m² higher BMI.
+
+```{r main-result}
+
+ci <- confint(model_sbp)["bmi5", ]
+
+coef_table <- summary(model_sbp)$coefficients
+
+main_result <- tibble(
+  Estimate = unname(coef(model_sbp)["bmi5"]),
+  CI_lower = unname(ci[1]),
+  CI_upper = unname(ci[2]),
+  p_value = unname(coef_table["bmi5", "Pr(>|t|)"]),
+  N = nrow(dat_s)
+) %>%
+  mutate(
+    across(
+      c(Estimate, CI_lower, CI_upper),
+      ~ round(.x, 3)
+    ),
+    p_value = signif(p_value, 3)
+  )
+
+kable(
+  main_result,
+  caption = "Adjusted association between BMI and systolic blood pressure"
+)
+
+```
+
+# 8. Visualization of the regression result
+
+The following graph displays the estimated BMI association and its 95% confidence interval.
+
+```{r result-plot}
+
+ggplot(
+  main_result,
+  aes(
+    x = Estimate,
+    y = "BMI"
+  )
+) +
+  geom_point(size = 3) +
+  geom_errorbarh(
+    aes(
+      xmin = CI_lower,
+      xmax = CI_upper
+    ),
+    height = 0.15
+  ) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed"
+  ) +
+  labs(
+    title = "Adjusted association between BMI and systolic blood pressure",
+    x = "Difference in systolic blood pressure (mmHg) per 5 kg/m² higher BMI",
+    y = ""
+  ) +
+  theme_classic()
+
+```
+
+# 9. Conclusion
+
+The results are used to assess the research hypothesis.
+
+```{r conclusion}
+
+if (main_result$CI_lower > 0) {
+
+  conclusion <- paste(
+    "The results provide evidence of a positive association",
+    "between BMI and systolic blood pressure."
+  )
+
+} else if (main_result$CI_upper < 0) {
+
+  conclusion <- paste(
+    "The results provide evidence of a negative association",
+    "between BMI and systolic blood pressure."
+  )
+
+} else {
+
+  conclusion <- paste(
+    "There is insufficient statistical evidence of an association",
+    "between BMI and systolic blood pressure."
+  )
+
+}
+
+cat("Estimated difference:",
+    main_result$Estimate,
+    "mmHg per 5 kg/m² higher BMI\n")
+
+cat(
+  "95% confidence interval:",
+  main_result$CI_lower,
+  "to",
+  main_result$CI_upper,
+  "\n"
+)
+
+cat("P-value:", main_result$p_value, "\n")
+cat("Number of participants:", main_result$N, "\n\n")
+
+cat("Conclusion:", conclusion)
+
+```
+
+# 10. Limitations
+
+- The study is cross-sectional, so causality cannot be established.
+- Complete-case analysis may introduce selection bias if missing values are related to the study variables.
+- Alcohol consumption history is based on the available NHANES questionnaire variable and does not necessarily represent current alcohol consumption.
+- Other unmeasured variables may influence the association.
+- The analysis assumes that the preprocessed systolic blood pressure variable was calculated correctly.
+- The MEC examination weights are intended for the examination data from the relevant NHANES cycle. Combining multiple cycles requires appropriate combined weights.
+```
+
+Add a new chunk by clicking the *Insert Chunk* button on the toolbar or by pressing *Ctrl+Alt+I*.
+
+When you save the notebook, an HTML file containing the code and output will be saved alongside it (click the *Preview* button or press *Ctrl+Shift+K* to preview the HTML file).
+
+The preview shows you a rendered HTML copy of the contents of the editor. Consequently, unlike *Knit*, *Preview* does not run any R code chunks. Instead, the output of the chunk when it was last run in the editor is displayed.
