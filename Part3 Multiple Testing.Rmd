@@ -1,0 +1,288 @@
+---
+title: "Part 3:Multiple Testing"
+output: html_document
+date: "2026-12-10"
+---
+# 1. Study population and contrast
+Research question: which laboratory biomarkers differ between obese and
+non-obese US adults, after adjustment for age and sex? The PCA in Part 1
+showed that BMI loads together with inflammatory, lipid and glycaemic
+markers; here we test these associations formally.
+Population: examined adults aged ≥ 20 years, not pregnant, with BMI.
+Contrast: obese (BMI ≥ 30 kg/m²) versus non-obese (BMI < 30 kg/m²).
+````{r}
+library(tidyverse)
+options(digits = 15)
+
+# guess_max = Inf: read ALL rows before guessing column types.
+# Otherwise lab columns that are empty in the first 1000 rows are read
+# as logical and their values are silently lost.
+nhanes_adults <- read_csv("NHANES_adults_preprocessed.csv", guess_max = Inf)
+codebook <- read.csv("NHANES_20212023_codebook_filtered.csv",
+                     fileEncoding = "Windows-1252", stringsAsFactors = FALSE)
+
+p3 <- nhanes_adults %>%
+  filter(
+    RIDSTATR == 2,          # examined participants
+    RIDAGEYR >= 20,         # adults
+    !(RIDEXPRG %in% 1),     # not pregnant
+    !is.na(BMXBMI)          # BMI needed to define the groups
+  ) %>%
+  mutate(
+    obese    = factor(ifelse(BMXBMI >= 30, "Obese", "Non-obese"),
+                      levels = c("Non-obese", "Obese")),   # reference = non-obese
+    RIAGENDR = factor(RIAGENDR, levels = c("Male", "Female"))
+  )
+
+nrow(p3)          # 5929
+table(p3$obese)   # Non-obese 3490, Obese 2439
+````
+# 2. Feature selection
+Candidate features: all laboratory variables, excluding survey weights,
+comment codes, duplicated units (same value in a second unit), the
+fasting questionnaire and variables with ≤ 10 distinct values
+(categorical test results such as hepatitis serology). Two filters that
+do not use the group labels were then applied: (1) analytes with ≥ 50%
+of values below the limit of detection, and (2) features with ≥ 50%
+missing values were removed.
+```{r}
+# --- candidate laboratory features ---
+stem      <- trimws(sub("\\s*\\([^)]*\\)\\s*$", "", codebook$label, perl = TRUE))
+is_dup    <- duplicated(paste(codebook$file, stem, sep = "||"))  # 2nd unit = duplicate
+is_weight <- startsWith(codebook$variable, "WT")
+is_comment <- grepl("\\b(?:comment|cmt|comt)\\b", codebook$label,
+                    ignore.case = TRUE, perl = TRUE)
+
+lab_vars <- codebook$variable[codebook$component == "Laboratory" &
+                              !is_weight & !is_comment & !is_dup &
+                              codebook$file != "FASTQX_L"]
+length(lab_vars)    # 184
+
+# keep continuous features: more than 10 distinct values
+n_distinct_vals <- sapply(p3[lab_vars], function(x) n_distinct(x, na.rm = TRUE))
+cont_vars <- lab_vars[n_distinct_vals > 10]
+length(cont_vars)   # 158
+```
+```{r}
+# --- filter 1: % below the limit of detection (from the comment codes) ---
+comment_cols <- codebook$variable[is_comment]
+dup_cols     <- codebook$variable[is_dup & !is_weight & codebook$file != "FASTQX_L"]
+var_list     <- codebook$variable
+skip         <- c(comment_cols, dup_cols)
+
+lod <- map_dfr(comment_cols, function(cc) {
+  if (startsWith(cc, "BMI")) return(NULL)        # body-measure comments, not LOD
+  j <- match(cc, var_list) - 1
+  while (var_list[j] %in% skip) j <- j - 1        # measurement is just above its comment code
+  n <- sum(!is.na(p3[[cc]]))
+  if (n == 0) return(NULL)
+  tibble(feature = var_list[j],
+         pct_below_LOD = 100 * sum(p3[[cc]] == 1, na.rm = TRUE) / n)
+})
+
+high_lod  <- intersect(cont_vars, lod$feature[lod$pct_below_LOD >= 50])
+length(high_lod)    # 32
+vars_lod  <- setdiff(cont_vars, high_lod)
+
+# --- filter 2: % missing ---
+pct_missing  <- colMeans(is.na(p3[vars_lod])) * 100
+high_missing <- vars_lod[pct_missing >= 50]
+length(high_missing)   # 11
+high_missing
+
+features_tested <- setdiff(vars_lod, high_missing)
+length(features_tested)   # 115
+```
+**Feature filtering:**
+
+- 184 laboratory variables (after removing weights, comment codes, duplicated units and the fasting questionnaire)
+- − 26 with ≤ 10 distinct values → 158 continuous features
+- − 32 with ≥ 50% below the LOD
+- − 11 with ≥ 50% missing values
+- **= 115 features tested**
+
+**Result.** Of 184 candidate laboratory variables, 26 had ≤ 10 distinct
+values, 32 had ≥ 50% of values below the LOD and 11 had ≥ 50% missing
+values. In total, 115 features were tested.
+
+# 3. Model per feature
+For each feature, a linear regression model was fitted:
+feature ~ obese + age + sex. The contrast of interest is the coefficient
+of obese (obese vs non-obese). Right-skewed, strictly positive features
+(skewness > 1) were log-transformed, so that the coefficient can be
+expressed as a percentage difference: 100 × (exp(β) − 1). To compare
+effect sizes across features with different units, a standardised
+effect (β divided by the SD of the feature) was also calculated.
+Each model uses all participants with data for that feature (complete
+cases per feature).
+```{r}
+# skewness (same formula as pandas / e1071 type 2)
+skewness <- function(x) {
+  n <- length(x); m <- mean(x)
+  g1 <- (sum((x - m)^3) / n) / (sum((x - m)^2) / n)^1.5
+  g1 * sqrt(n * (n - 1)) / (n - 2)
+}
+
+# fit one model for one feature and return the obese coefficient
+fit_one <- function(feature) {
+  d <- p3 %>%
+    select(y = all_of(feature), obese, RIDAGEYR, RIAGENDR) %>%
+    drop_na()
+
+  logged <- min(d$y) > 0 && skewness(d$y) > 1     # log only skewed, positive features
+  if (logged) d$y <- log(d$y)
+
+  fit <- lm(y ~ obese + RIDAGEYR + RIAGENDR, data = d)
+  cf  <- coef(summary(fit))["obeseObese", ]
+
+  tibble(
+    feature         = feature,
+    n               = nrow(d),
+    log_transformed = logged,
+    estimate        = unname(cf["Estimate"]),
+    se              = unname(cf["Std. Error"]),
+    p_value         = unname(cf["Pr(>|t|)"]),
+    std_effect      = unname(cf["Estimate"]) / sd(d$y)
+  )
+}
+
+# run it for all 115 features
+results <- map_dfr(features_tested, fit_one)
+
+nrow(results)                  # 115
+sum(results$log_transformed)   # 70
+range(results$n)               # 2984 5807
+```
+
+# 4. Multiple testing correction
+P-values were adjusted with the Benjamini–Hochberg procedure (false
+discovery rate, FDR); features with q < 0.05 were considered
+significant. Bonferroni-adjusted p-values are shown for comparison.
+
+```{r}
+results <- results %>%
+  mutate(
+    q_value      = p.adjust(p_value, method = "BH"),
+    p_bonferroni = p.adjust(p_value, method = "bonferroni"),
+    pct_diff     = ifelse(log_transformed, 100 * (exp(estimate) - 1), NA),
+    label        = codebook$label[match(feature, codebook$variable)]
+  ) %>%
+  arrange(p_value)
+
+# how many significant?
+sum(results$p_value < 0.05)        # 91  (no correction)
+sum(results$q_value < 0.05)        # 91  (BH, FDR 5%)
+sum(results$p_bonferroni < 0.05)   # 79  (Bonferroni)
+sum(results$q_value < 0.05 & results$estimate > 0)   # 50 higher in obese
+sum(results$q_value < 0.05 & results$estimate < 0)   # 41 lower in obese
+
+# top 10
+print(as.data.frame(results %>%
+  select(feature, label, n, log_transformed, estimate, pct_diff, p_value, q_value) %>%
+  head(10)))
+
+# save for the report
+write_csv(results, "part3_results.csv")
+```
+**Result.** Of the 115 biomarkers tested, 91 were significantly
+associated with obesity after Benjamini–Hochberg correction (FDR 5%):
+50 were higher and 41 lower in obese adults (79 remained significant
+with Bonferroni correction). The strongest associations were found for
+hs-CRP (157.66240000053435% higher in obese adults), fasting insulin
+(108.83392156663021% higher), SHBG (27.351672981443443% lower) and HDL
+cholesterol (13.193268618109933% lower). At an FDR of 5%, we expect on
+average at most 5% of these 91 discoveries to be false positives.
+Because of the large sample size, even small differences reached
+statistical significance, so effect sizes should be considered when
+interpreting these results.
+
+# 5. Visualisation: volcano plot
+Each point is one biomarker. The x-axis shows the standardised
+difference between obese and non-obese adults (β divided by the SD of
+the feature, so that features with different units are comparable),
+the y-axis the –log10 p-value. The dashed line marks the significance
+threshold after Benjamini–Hochberg correction (FDR 5%).
+
+```{r}
+library(ggrepel)
+
+volcano_data <- results %>%
+  mutate(
+    short_label = str_remove(label, "\\s*\\([^)]*\\)\\s*$"),   # remove the unit
+    group = case_when(
+      q_value >= 0.05 ~ "Not significant",
+      estimate > 0    ~ "Higher in obese",
+      TRUE            ~ "Lower in obese"
+    )
+  )
+
+# p-value that corresponds to q = 0.05 (largest p among significant features)
+p_threshold <- max(volcano_data$p_value[volcano_data$q_value < 0.05])
+p_threshold   # 0.0296061447722866
+
+volcano_plot <- ggplot(volcano_data,
+                       aes(x = std_effect, y = -log10(p_value), colour = group)) +
+  geom_point(size = 2, alpha = 0.85) +
+  geom_hline(yintercept = -log10(p_threshold), linetype = "dashed", colour = "grey50") +
+  geom_vline(xintercept = 0, colour = "grey70") +
+  geom_text_repel(data = head(volcano_data, 10),          # label the 10 smallest p-values
+                  aes(label = short_label),
+                  size = 3, show.legend = FALSE, max.overlaps = Inf) +
+  scale_colour_manual(values = c("Higher in obese" = "#C44E52",
+                                 "Lower in obese"  = "#4C72B0",
+                                 "Not significant" = "grey70")) +
+  labs(x = "Standardised difference, obese vs non-obese (SD units)",
+       y = expression(-log[10](p-value)),
+       colour = NULL) +
+  theme_classic() +
+  theme(legend.position = "top")
+
+volcano_plot
+ggsave("part3_volcano.png", volcano_plot, width = 7, height = 5, dpi = 300)
+```
+**Result.** The volcano plot (Figure X) shows a clear pattern: markers
+of inflammation (hs-CRP, white blood cell count), insulin resistance
+and glycaemia (insulin, HbA1c), and lipid metabolism (triglycerides)
+as well as uric acid were higher in obese adults, whereas SHBG, HDL
+cholesterol and albumin were lower. The largest standardised
+differences were found for insulin (0.95286021637391 SD) and hs-CRP,
+and for SHBG (-0.5612278661265917 SD) in the opposite direction.
+24 biomarkers, including LDL cholesterol, were not significantly
+associated with obesity.
+
+# 6. Results table
+Top 10 biomarkers (smallest p-values) with the difference between obese
+and non-obese adults and its 95% confidence interval. For log-transformed
+features the difference is expressed as a percentage; for the other
+features it is in the original unit.
+
+```{r}
+results <- results %>%
+  mutate(
+    t_crit   = qt(0.975, df = n - 4),               # n minus 4 model parameters
+    ci_low   = estimate - t_crit * se,
+    ci_high  = estimate + t_crit * se,
+    effect   = ifelse(log_transformed, pct_diff, estimate),
+    eff_low  = ifelse(log_transformed, 100 * (exp(ci_low)  - 1), ci_low),
+    eff_high = ifelse(log_transformed, 100 * (exp(ci_high) - 1), ci_high),
+    unit     = ifelse(log_transformed, "%", str_extract(label, "(?<=\\()[^()]*(?=\\)\\s*$)"))
+  )
+
+table_top10 <- results %>%
+  head(10) %>%
+  transmute(
+    Biomarker = str_remove(label, "\\s*\\([^)]*\\)\\s*$"),
+    n,
+    Difference = effect,
+    CI_low     = eff_low,
+    CI_high    = eff_high,
+    Unit       = unit,
+    q_value
+  )
+
+print(as.data.frame(table_top10))
+
+# full table with all 115 features (for the Supplementary / GitHub)
+write_csv(results, "part3_results.csv")
+```
+

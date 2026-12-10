@@ -1,0 +1,498 @@
+---
+title: "Part 1b: General preprocessing, limit of detection and PCA"
+output: html_document
+---
+
+This notebook complements `1_data_exploration_preprocessing.Rmd`. It covers
+the general preprocessing steps (special codes, non-feature columns, values
+below the limit of detection, missingness by NHANES module) and a PCA to check
+whether participants cluster by biology or by a technical factor. The
+features selected here are also the basis of the multiple testing study
+(`3_multiple_testing.Rmd`).
+
+```{r setup}
+# show numbers at full precision (no rounding in the output)
+options(digits = 15)
+
+# folder that contains the two csv files (change if needed)
+data_dir <- "."
+```
+
+
+# Part 1: General preprocessing
+
+## 1.1 Load data
+We load the merged dataset and the codebook. The codebook needs latin1
+encoding because of special characters.
+
+```{r load}
+df <- read.csv(file.path(data_dir, "NHANES_20212023_merged_filtered.csv"))
+cb <- read.csv(file.path(data_dir, "NHANES_20212023_codebook_filtered.csv"),
+               fileEncoding = "latin1")
+
+dim(df)                       # expected: 11933 486
+anyDuplicated(df$SEQN) == 0   # TRUE -> one row per participant
+```
+
+**Result.** The dataset contains 11,933 participants (rows) and 486 variables (columns). SEQN is unique, so each row is one participant (no repeated measurements).
+
+## 1.2 Variables and variable types
+All variables are stored as numbers, but many are categorical codes
+(e.g. RIAGENDR: 1 = male, 2 = female). Variable types are therefore
+determined from the codebook, not from the data type.
+
+```{r types}
+setdiff(names(df), cb$variable)   # character(0) -> every column is in the codebook
+table(cb$component)
+
+# number of distinct values per column, as a rough guide to variable type
+n_unique <- sapply(df, function(x) length(unique(na.omit(x))))
+table(cut(n_unique, c(0, 2, 10, 50, Inf)))
+
+head(df[, c("SEQN", "RIAGENDR", "RIDAGEYR", "RIDRETH3", "BMXBMI", "LBXGH")])
+table(df$BPAOARM, useNA = "ifany")   # the only text column
+```
+
+**Result.** All 486 variables are described in the codebook: 387 laboratory, 40 questionnaire, 32 examination and 27 demographic variables. By number of distinct values: 149 variables have at most 2 values (binary variables or comment codes), 56 have 3-10 (categorical or ordinal), 60 have 11-50 and 220 have more than 50 (mostly continuous). BPAOARM (arm used for blood pressure, R/L) is the only text variable (nominal). Final variable types were assigned from the codebook: e.g. sex and race/ethnicity are nominal, education is ordinal, household size is discrete, BMI and laboratory values are continuous.
+
+## 2.1 Keep examined participants
+Participants with RIDSTATR = 1 (interview only, n = 3,073) have 100%
+missing examination and laboratory data (structural missingness), so they
+were excluded.
+
+```{r exam}
+tapply(is.na(df$BMXBMI), df$RIDSTATR, mean)   # 1 -> 1.0, 2 -> 0.0439...
+
+df_exam <- df[df$RIDSTATR == 2, ]
+dim(df_exam)   # expected: 8860 486
+```
+
+**Result.** BMI is missing for 100% of interview-only participants (RIDSTATR = 1) versus 4.3905% of examined participants (RIDSTATR = 2), confirming that the missingness is structural. 8,860 participants remain.
+
+## 2.3 Recode refused / don't know as missing
+"Refused" and "Don't know" are stored as numeric codes that differ per
+variable and can overlap with valid values (e.g. RIDAGEYR = 7 is a real
+age, ALQ121 = 7 means "once a month"). They were recoded to missing per
+variable, based on the CDC codebook.
+
+```{r codes-adult}
+missing_codes <- list(
+  # demographics
+  DMDEDUC2 = c(7, 9), DMDMARTZ = c(77, 99), DMDBORN4 = c(77, 99),
+  DMDYRUSR = c(77, 99), DMQMILIZ = c(7, 9),
+  # alcohol
+  ALQ111 = c(7, 9), ALQ121 = c(77, 99), ALQ130 = c(777, 999),
+  ALQ142 = c(77, 99), ALQ270 = c(77, 99), ALQ280 = c(77, 99),
+  ALQ151 = c(7, 9), ALQ170 = c(777, 999),
+  # diet behaviour (yes/no questions)
+  DBQ301 = c(7, 9), DBQ330 = c(7, 9), DBQ930 = c(7, 9),
+  DBQ935 = c(7, 9), DBQ940 = c(7, 9), DBQ945 = c(7, 9)
+)
+
+before <- colSums(is.na(df_exam[names(missing_codes)]))
+for (v in names(missing_codes)) {
+  df_exam[[v]][df_exam[[v]] %in% missing_codes[[v]]] <- NA
+}
+after <- colSums(is.na(df_exam[names(missing_codes)]))
+recoded <- after - before
+recoded[recoded > 0]
+```
+
+**Result.** In total about 130 values were recoded to missing (e.g. DMDYRUSR: 38, ALQ142: 20, ALQ130: 14). Blindly replacing every 7 or 9 would have been wrong: RIDRETH3 = 7 (other/multiracial, 647 participants) and DMDHHSIZ = 7 (7 or more household members, 466 participants) are valid values.
+
+### 2.3b Child-specific variables
+Code lengths differ per variable (e.g. 9999 for birth weight, 999999 for
+age in days), because the code must be larger than any valid value.
+(These variables were later removed because the analysis was restricted
+to adults; see 2.5b.)
+
+```{r codes-child}
+child_missing_codes <- list(
+  DBQ010 = c(7, 9), DBQ360 = c(7, 9), DBQ370 = c(7, 9), DBQ390 = c(7, 9),
+  DBQ400 = c(7, 9), DBQ421 = c(7, 9), DBQ424 = c(7, 9),
+  ECQ080 = c(7, 9), ECQ090 = c(7, 9), WHQ030E = c(7, 9), MCQ080E = c(7, 9),
+  DBD381 = c(7777, 9999), DBD411 = c(7777, 9999),
+  ECD070A = c(7777, 9999), ECD070B = c(7777, 9999),
+  DBD030 = c(777777, 999999), DBD041 = c(777777, 999999),
+  DBD050 = c(777777, 999999), DBD055 = c(777777, 999999),
+  DBD061 = c(777777, 999999),
+  DBQ073A = c(77, 99)
+)
+
+before <- colSums(is.na(df_exam[names(child_missing_codes)]))
+for (v in names(child_missing_codes)) {
+  df_exam[[v]][df_exam[[v]] %in% child_missing_codes[[v]]] <- NA
+}
+after <- colSums(is.na(df_exam[names(child_missing_codes)]))
+recoded <- after - before
+recoded[recoded > 0]
+```
+
+**Result.** For example, birth weight (ECD070A) had 92 recoded values; 7 and 9 are valid weights in pounds for this variable, so only 7777 and 9999 were recoded.
+
+### 2.3c "Not yet happened" codes (666666)
+666666 means the event has not happened yet (e.g. still breastfed). This
+is informative (censored), not missing. It was stored in a separate 0/1
+indicator and the original value was set to missing.
+
+```{r code-666666}
+df_exam$still_breastfed <- as.integer(df_exam$DBD030 %in% 666666)
+df_exam$never_formula   <- as.integer(df_exam$DBD041 %in% 666666)
+df_exam$still_formula   <- as.integer(df_exam$DBD050 %in% 666666)
+df_exam$no_other_food   <- as.integer(df_exam$DBD055 %in% 666666)
+
+for (v in c("DBD030", "DBD041", "DBD050", "DBD055")) {
+  df_exam[[v]][df_exam[[v]] %in% 666666] <- NA
+}
+
+colSums(df_exam[, c("still_breastfed", "never_formula",
+                    "still_formula", "no_other_food")])   # 4 4 2 2
+sapply(df_exam[, c("DBD030", "DBD041", "DBD050", "DBD055", "DBD061")],
+       max, na.rm = TRUE)                                  # all <= 1095 days
+```
+
+**Result.** 4, 4, 2 and 2 participants had a 666666 code in DBD030, DBD041, DBD050 and DBD055. After recoding, all maxima are realistic (at most 1,095 days = 3 years), so no special code remains.
+
+## 2.4 Separate non-feature columns
+(1) the same lab value in a second unit, identified as variables from the
+same file whose codebook label is identical after removing the unit
+(fasting time in hours and minutes was kept, as these are two parts of
+one value); (2) survey weights and design variables; (3) comment codes.
+Duplicated units were removed; weights and comment codes were stored in
+separate tables.
+
+```{r non-features}
+# (1) duplicated units: same file + same label after removing "(unit)"
+stem      <- trimws(sub("\\s*\\([^)]*\\)\\s*$", "", cb$label, perl = TRUE))
+is_dup    <- duplicated(paste(cb$file, stem, sep = "||"))   # 2nd copy = duplicate
+is_weight <- startsWith(cb$variable, "WT")
+not_fast  <- cb$file != "FASTQX_L"
+dup_unit_cols <- cb$variable[is_dup & !is_weight & not_fast]
+
+# (2) survey weights + design variables
+design_cols <- c(cb$variable[is_weight], "SDMVSTRA", "SDMVPSU")
+
+# (3) comment codes: label contains "comment", "cmt" or "comt"
+is_comment   <- grepl("\\b(?:comment|cmt|comt)\\b", cb$label,
+                      ignore.case = TRUE, perl = TRUE)
+comment_cols <- cb$variable[is_comment]
+
+length(dup_unit_cols)   # 44
+length(design_cols)     # 31
+length(comment_cols)    # 123
+
+design   <- df_exam[, c("SEQN", design_cols)]
+comments <- df_exam[, c("SEQN", comment_cols)]
+features <- df_exam[, setdiff(names(df_exam),
+                              c(dup_unit_cols, design_cols, comment_cols))]
+
+dim(design); dim(comments); dim(features)   # 8860 32 / 8860 124 / 8860 292
+```
+
+**Result.** 44 duplicated-unit columns were removed (e.g. LBDTCSI = total cholesterol in mmol/L, duplicate of LBXTC in mg/dL). Note that a name ending in "SI" is not enough to identify a duplicate: LBXWBCSI (white blood cell count) is the only column for that measurement. 31 weight/design columns and 123 comment-code columns were stored separately. The feature table contains 292 columns (486 original + 4 indicators from 2.3c - 44 - 31 - 123).
+
+
+## 2.5 Keep adults (age >= 20)
+The analysis is restricted to adults aged 20 years and older, as in earlier
+NHANES studies (Flegal et al., 2010): education is only asked from age 20 and
+adult reference values (e.g. BMI categories) apply from age 20. The filter is
+applied to the feature, design and comment-code tables, so that all three
+keep the same participants.
+
+```{r adults}
+keep <- features$RIDAGEYR >= 20
+
+features <- features[keep, ]
+design   <- design[keep, ]
+comments <- comments[keep, ]
+
+dim(features); dim(design); dim(comments)   # 6064 292 / 6064 32 / 6064 124
+```
+
+**Result.** 6,064 examined adults remain.
+
+
+### 2.5b Remove empty and constant columns
+After restricting to adults, child-only variables are completely missing,
+and some variables have the same value for every participant. These
+columns carry no information and were removed.
+
+```{r empty-constant}
+empty_cols <- names(features)[sapply(features, function(x) all(is.na(x)))]
+const_cols <- names(features)[sapply(features,
+                                     function(x) length(unique(na.omit(x))) == 1)]
+
+length(empty_cols); empty_cols   # 36
+length(const_cols); const_cols   # 10
+
+features <- features[, !(names(features) %in% c(empty_cols, const_cols))]
+dim(features)   # 6064 246
+```
+
+
+
+**Result.** 36 child-only or youth-only variables were completely empty in adults (e.g. breastfeeding, birth weight, head circumference, school meals, household reference person). 10 variables were constant: SDDSRVYR and RIDSTATR (same for everyone by design), the four infant indicators from 2.3c (all 0 in adults), LBDHD (hepatitis D antibody, negative in all adults) and three VOCs that are 100% below the LOD. 246 columns remain.
+
+
+## 2.6 Values below the limit of detection (LOD)
+NHANES replaces values below the LOD by LOD/sqrt(2); the comment code
+indicates these values (0 = detected, 1 = below LOD). We calculated, per
+analyte, the percentage of participants below the LOD.
+
+```{r lod}
+var_list <- cb$variable
+skip     <- c(comment_cols, dup_unit_cols)
+
+lod_rows <- list()
+for (cc in comment_cols) {
+  if (startsWith(cc, "BMI")) next           # body measure comments are not about LOD
+  j <- match(cc, var_list) - 1
+  while (var_list[j] %in% skip) j <- j - 1  # go up until we find a real measurement
+  m <- var_list[j]
+
+  n_measured <- sum(!is.na(comments[[cc]]))
+  n_below    <- sum(comments[[cc]] == 1, na.rm = TRUE)
+  lod_rows[[cc]] <- data.frame(measure = m, comment = cc, n = n_measured,
+                               pct_below_LOD = round(100 * n_below / n_measured, 1))
+}
+lod <- do.call(rbind, lod_rows)
+lod <- lod[order(lod$pct_below_LOD), ]
+lod$label <- cb$label[match(lod$measure, cb$variable)]
+rownames(lod) <- NULL
+lod
+
+sum(lod$pct_below_LOD < 50)    # 68
+sum(lod$pct_below_LOD >= 50)   # 46
+```
+
+
+
+**Result.** Values flagged as below the LOD are indeed LOD/sqrt(2): e.g. for serum cotinine the substituted value is 0.007 ng/mL and 0.007 x sqrt(2) = 0.0099 is the lowest detected value (0.01 ng/mL). Of the 114 analytes with a comment code, 68 have < 50% of values below the LOD and 46 have >= 50% (mostly volatile organic compounds and PFAS).
+
+
+### 2.6b Remove analytes with >= 50% below the LOD
+For analytes with < 50% of values below the LOD, the NHANES substituted
+values (LOD/sqrt(2)) were kept. Analytes with >= 50% below the LOD were
+removed, because most participants share the same substituted value.
+This criterion does not depend on any group labels.
+
+```{r lod-remove}
+high_lod <- lod$measure[lod$pct_below_LOD >= 50]
+length(high_lod)                                   # 46
+high_lod[!(high_lod %in% names(features))]         # already removed in 2.5b
+to_drop <- intersect(high_lod, names(features))
+length(to_drop)                                    # 43
+
+features <- features[, !(names(features) %in% to_drop)]
+dim(features)   # 6064 203
+```
+
+
+
+**Result.** 43 analytes were removed (the other 3 were already removed as constant columns in 2.5b). 203 columns remain.
+
+
+## 3. Missing values
+### 3.1 Percentage missing per variable
+
+```{r missing}
+miss <- data.frame(variable    = names(features),
+                   pct_missing = colMeans(is.na(features)) * 100)
+miss$label     <- cb$label[match(miss$variable, cb$variable)]
+miss$file      <- cb$file[match(miss$variable, cb$variable)]
+miss$component <- cb$component[match(miss$variable, cb$variable)]
+miss <- miss[order(miss$pct_missing), ]
+
+summary(miss$pct_missing)
+sd(miss$pct_missing)
+```
+
+
+
+**Result.** Half of the variables have less than 6.860158311345646% missing values and three quarters less than 10.273746701846965%, but a small group of variables has far more missing values (maximum 99.70316622691293%): missingness is not spread evenly, which points to missingness by design rather than random missingness.
+
+
+### 3.2 Missing data by NHANES module
+
+```{r missing-plot, fig.width = 7, fig.height = 9}
+by_module <- sort(tapply(miss$pct_missing, miss$file, median))
+cols <- ifelse(by_module < 20, "#4C72B0",
+               ifelse(by_module < 90, "#DD8452", "#C44E52"))
+
+plot_missing <- function() {
+  par(mar = c(5, 8, 3, 1))
+  barplot(by_module, horiz = TRUE, las = 1, col = cols, border = NA,
+          xlim = c(0, 100),
+          xlab = "Median % missing per variable (adults >= 20, n = 6,064)",
+          main = "Missing data by NHANES module")
+  abline(v = c(20, 90), lty = 2, col = "grey")
+}
+
+plot_missing()                                   # show in the document
+png("missing_by_module.png", width = 7, height = 9, units = "in", res = 300)
+plot_missing()                                   # save for the report
+dev.off()
+```
+
+
+
+**Result.** Three groups are visible. Blue (< 20% missing): item non-response, e.g. no blood sample obtained (blood pressure, body measures, most laboratory tests). Orange (20-90%): missing by design: questionnaire skip patterns (alcohol, 35.22%: participants who never drank were not asked follow-up questions), the fasting subsample (glucose, insulin, triglycerides, about 47-50%), random subsamples (VOCs, 58.29%; PFAS, 63.82%) and tests only performed in specific sex/age groups (ferritin, transferrin receptor and alpha-1-acid glycoprotein, 79.78%; pregnancy test, 81.37%). Red (> 90%): the fasting questionnaire follow-up questions, asked only to participants who reported consuming the item. Variables in the orange group are kept and analysed within the participants who were measured.
+
+
+### 3.3 Remove variables with > 90% missing
+Three types of missingness were observed: item non-response (blood draw
+not obtained), missing by design (subsamples, sex/age-specific tests,
+questionnaire skip patterns) and questions asked only to a very small
+group. Variables with > 90% missing were removed.
+
+```{r high-missing}
+high_missing <- miss[miss$pct_missing > 90, c("variable", "pct_missing", "label")]
+nrow(high_missing)   # 11
+high_missing
+
+features <- features[, !(names(features) %in% high_missing$variable)]
+dim(features)   # 6064 192
+```
+
+
+
+**Result.** 11 variables were removed: the time since the last coffee/tea, alcohol, gum, antacids and supplements (hours and minutes) from the fasting questionnaire, and the hepatitis C genotype (only determined in RNA-positive participants). Removal was done per variable, not per module: PHAFSTHR (total fasting time) in the same module is available for almost all participants (67 missing) and was kept. 192 columns remain.
+
+
+### 3.4 Handling of remaining missing values
+No participants were removed at this stage. Remaining missing values are
+handled per analysis: complete-case analysis for the regression model
+(Part 2), per-feature available data for the multiple testing study
+(Part 3), and imputation fitted on the training set only for the machine
+learning models (Part 4).
+
+
+## 4. Mean blood pressure
+Systolic and diastolic blood pressure were calculated as the mean of the
+oscillometric readings when at least two readings were available (same rule
+as in `1_data_exploration_preprocessing.Rmd`).
+
+```{r derived}
+sbp_cols <- c("BPXOSY1", "BPXOSY2", "BPXOSY3")
+dbp_cols <- c("BPXODI1", "BPXODI2", "BPXODI3")
+
+n_sbp <- rowSums(!is.na(features[, sbp_cols]))
+n_dbp <- rowSums(!is.na(features[, dbp_cols]))
+features$SBP_mean <- ifelse(n_sbp >= 2, rowMeans(features[, sbp_cols], na.rm = TRUE), NA)
+features$DBP_mean <- ifelse(n_dbp >= 2, rowMeans(features[, dbp_cols], na.rm = TRUE), NA)
+
+sum(!is.na(features$SBP_mean))   # 5857
+```
+
+
+## 5. Principal component analysis (PCA)
+Do participants cluster by biology (sex, age) or by a technical factor?
+The only technical/design factor available is the six-month exam period
+(RIDEXMON: 1 = November-April, 2 = May-October). PCA was performed on
+continuous laboratory and examination variables with < 20% missing and
+more than 10 distinct values. Individual blood pressure readings were
+replaced by the mean SBP and DBP (section 4), and fasting time was excluded (not a
+biological measurement). Right-skewed, strictly positive variables
+(skewness > 1) were log-transformed, and all variables were standardised
+(mean 0, SD 1), because they are measured in very different units.
+
+```{r pca-data}
+# skewness, same formula as pandas .skew() (adjusted Fisher-Pearson)
+skewness <- function(x) {
+  x <- x[!is.na(x)]
+  n <- length(x)
+  m <- mean(x)
+  g1 <- (sum((x - m)^3) / n) / (sum((x - m)^2) / n)^1.5
+  g1 * sqrt(n * (n - 1)) / (n - 2)
+}
+
+comp     <- cb$component[match(names(features), cb$variable)]
+miss_pct <- colMeans(is.na(features)) * 100
+n_unique <- sapply(features, function(x) length(unique(na.omit(x))))
+
+cand <- names(features)[comp %in% c("Laboratory", "Examination") &
+                        miss_pct < 20 & n_unique > 10 &
+                        !startsWith(names(features), "BPXO") &
+                        !startsWith(names(features), "PHAFST")]
+pca_vars <- c(cand, "SBP_mean", "DBP_mean")
+length(pca_vars)   # 118
+
+# PCA needs complete data: keep participants with all 118 variables
+X <- na.omit(features[, pca_vars])
+dim(X)             # 3952 118
+
+# log-transform right-skewed, strictly positive variables
+sk     <- sapply(X, skewness)
+to_log <- pca_vars[sk > 1 & sapply(X, function(x) all(x > 0))]
+length(to_log)     # 65
+X[to_log] <- lapply(X[to_log], log)
+```
+
+**Result.** 118 variables were used. 3,952 of the 6,064 adults had
+complete data on all of them; 65 variables were log-transformed.
+
+```{r pca-fit}
+pca <- prcomp(X, center = TRUE, scale. = TRUE)
+
+var_expl <- pca$sdev^2 / sum(pca$sdev^2)
+var_expl[1:5]   # proportion of variance explained by PC1-PC5
+
+# variables with the largest loadings (sign may be flipped compared with
+# other software; this does not change the interpretation)
+pc1 <- pca$rotation[, 1]
+pc2 <- pca$rotation[, 2]
+pc1[order(-abs(pc1))[1:8]]
+pc2[order(-abs(pc2))[1:8]]
+
+# mean PC scores per group
+meta  <- features[rownames(X), c("RIAGENDR", "RIDAGEYR", "RIDEXMON")]
+sex   <- factor(meta$RIAGENDR, levels = c(1, 2), labels = c("Male", "Female"))
+age   <- cut(meta$RIDAGEYR, c(19, 39, 59, 80), labels = c("20-39", "40-59", "60-80"))
+exam  <- factor(meta$RIDEXMON, levels = c(1, 2), labels = c("Nov-Apr", "May-Oct"))
+scores <- pca$x[, 1:2]
+
+aggregate(scores, list(sex = sex), mean)
+aggregate(scores, list(age = age), mean)
+aggregate(scores, list(exam_period = exam), mean)
+```
+
+```{r pca-plot, fig.width = 15, fig.height = 5}
+plot_pca <- function() {
+  par(mfrow = c(1, 3))
+  groups <- list("Sex" = sex, "Age group" = age, "Exam period" = exam)
+  pal <- c("#4C72B0", "#DD8452", "#55A868")
+  for (g in names(groups)) {
+    f <- groups[[g]]
+    plot(scores[, 1], scores[, 2], pch = 16, cex = 0.4,
+         col = adjustcolor(pal[as.integer(f)], alpha.f = 0.4),
+         xlab = sprintf("PC1 (%.1f%%)", 100 * var_expl[1]),
+         ylab = sprintf("PC2 (%.1f%%)", 100 * var_expl[2]), main = g)
+    legend("topright", legend = levels(f), col = pal[seq_along(levels(f))],
+           pch = 16, bty = "n")
+  }
+}
+plot_pca()
+png("pca_scores.png", width = 15, height = 5, units = "in", res = 300)
+plot_pca()
+dev.off()
+```
+
+**Result.** No single component dominates: PC1 explains
+8.27156916479091% and PC2 6.951031752325441% of the variance (PC3:
+6.440058827546097%), as expected for many partly independent
+biomarkers. PC1 separates men and women (mean PC1 score -1.7143269109502555
+vs 1.4844549361108426) and age groups (-1.9966228446468064,
+-0.5061377901852314 and 1.4403621830619762 for 20-39, 40-59 and 60-80
+years); its largest loadings are sex and reproductive hormones (FSH,
+anti-Mullerian hormone, testosterone, estradiol), vitamin D and folate.
+PC2 is a body-size/metabolic axis (largest loadings: waist circumference,
+BMI, hip circumference, weight, arm circumference, hs-CRP, triglycerides,
+HbA1c). The exam period hardly separates participants (mean PC1
+-0.13889373671114544 vs 0.11440946932597615; PC2 -0.14797543775572808 vs
+0.12189024291369001). Samples therefore cluster by biology (sex and age),
+not by the technical factor. This supports adjusting for age and sex in
+Parts 2 and 3, and PC2 shows that BMI is strongly linked to inflammatory,
+lipid and glycaemic markers, which motivates the multiple testing study
+(Part 3). (These numbers were checked in Python using the sample SD, as R
+does; in R the signs of the scores and loadings may be flipped, which does
+not change the interpretation.)
