@@ -574,6 +574,8 @@ regTermTest(
 The survey-weighted interaction analysis showed significant interactions between BMI and both age (β = -0.0097, p = 0.000211) and sex (β = 0.0978, p = 0.015844). The negative BMI-by-age interaction indicates that the positive association between BMI and diastolic blood pressure becomes weaker with increasing age. The positive BMI-by-sex interaction indicates that this association is stronger in males than in females.
 
 These findings suggest that both age and sex modify the association between BMI and diastolic blood pressure. Since the analysis is based on cross-sectional data, these associations should not be interpreted as causal relationships.
+
+# 20.VISUALIZE BMI-AGE INTERACTION - SBP
 ```{r}
 # Create prediction dataset
 prediction_data_dbp <- expand.grid(
@@ -622,3 +624,130 @@ ggplot(
 The predicted values illustrate a positive association between BMI and diastolic blood pressure across all three age groups. However, this association becomes weaker with increasing age, as shown by the less steep slopes at older ages. Furthermore, the association between BMI and diastolic blood pressure is stronger in males than in females. These patterns are consistent with the statistically significant interactions between BMI and age (β = -0.0097, p = 0.000211) and between BMI and sex (β = 0.0978, p = 0.015844).
 
 The figure displays predicted diastolic blood pressure values derived from the regression model, rather than directly measured values. Predictions are shown for BMI values ranging from 18 to 50 kg/m² and for ages 30, 50 and 70 years. Overall, both age and sex appear to modify the association between BMI and diastolic blood pressure. However, since this study uses cross-sectional data, these associations should not be interpreted as causal relationships.
+
+# 21. Residuals versus fitted values
+```{r}
+# Create diagnostic datasets for SBP and DBP
+
+diagnostics_sbp <- data.frame(
+  Fitted = fitted(model_sbp_centered),
+  Residuals = residuals(model_sbp_centered)
+)
+
+diagnostics_dbp <- data.frame(
+  Fitted = fitted(model_dbp_interaction),
+  Residuals = residuals(model_dbp_interaction)
+)
+
+
+# SBP: Residuals vs Fitted
+ggplot(diagnostics_sbp, aes(x = Fitted, y = Residuals)) +
+  geom_point(alpha = 0.3) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(method = "loess", se = FALSE) +
+  theme_classic() +
+  labs(
+    title = "SBP: Residuals vs Fitted",
+    x = "Fitted values",
+    y = "Residuals"
+  )
+
+
+# DBP: Residuals vs Fitted
+ggplot(diagnostics_dbp, aes(x = Fitted, y = Residuals)) +
+  geom_point(alpha = 0.3) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(method = "loess", se = FALSE) +
+  theme_classic() +
+  labs(
+    title = "DBP: Residuals vs Fitted",
+    x = "Fitted values",
+    y = "Residuals"
+  )
+
+
+# SBP: Normal Q-Q plot
+ggplot(diagnostics_sbp, aes(sample = Residuals)) +
+  stat_qq(alpha = 0.4) +
+  stat_qq_line() +
+  theme_classic() +
+  labs(title = "SBP: Normal Q-Q plot")
+
+
+# DBP: Normal Q-Q plot
+ggplot(diagnostics_dbp, aes(sample = Residuals)) +
+  stat_qq(alpha = 0.4) +
+  stat_qq_line() +
+  theme_classic() +
+  labs(title = "DBP: Normal Q-Q plot")
+```
+Residual diagnostic plots indicated that the majority of residuals were distributed around zero for both SBP and DBP. However, some deviations from the assumptions of linear regression were observed. The residuals-versus-fitted plots suggested possible mild non-linearity and non-constant variance, particularly for DBP at higher fitted values. The Q-Q plots showed deviations from the diagonal line at both tails, indicating that the residuals were not perfectly normally distributed. Nevertheless, given the relatively large sample size and the use of survey-weighted regression, these deviations do not automatically invalidate the analyses. The diagnostic findings should be considered when interpreting the results.
+
+# 22. Multicollinearity control
+```{r}
+# Install car package if necessary
+if (!requireNamespace("car", quietly = TRUE)) {
+  install.packages("car")
+}
+
+library(car)
+
+# VIF for SBP interaction model
+vif_sbp <- lm(
+  SBP_mean ~ BMXBMI * Age_centered +
+    BMXBMI * RIAGENDR,
+  data = nhanes_sbp
+)
+
+vif(vif_sbp)
+
+
+# VIF for DBP interaction model
+vif_dbp <- lm(
+  DBP_mean ~ BMXBMI * Age_centered +
+    BMXBMI * RIAGENDR,
+  data = nhanes_dbp
+)
+
+vif(vif_dbp)
+```
+```{r}
+# Calculate mean BMI in the analysis dataset
+mean_BMI <- mean(nhanes_sbp$BMXBMI, na.rm = TRUE)
+
+# Center BMI in both datasets
+nhanes_sbp <- nhanes_sbp %>%
+  mutate(
+    BMI_centered = BMXBMI - mean_BMI
+  )
+
+nhanes_dbp <- nhanes_dbp %>%
+  mutate(
+    BMI_centered = BMXBMI - mean_BMI
+  )
+
+# Check the mean of centered BMI
+mean(nhanes_sbp$BMI_centered)
+mean(nhanes_dbp$BMI_centered)
+```
+```{r}
+# SBP model with centered BMI
+vif_sbp_centered <- lm(
+  SBP_mean ~ BMI_centered * Age_centered +
+    BMI_centered * RIAGENDR,
+  data = nhanes_sbp
+)
+
+vif(vif_sbp_centered)
+
+
+# DBP model with centered BMI
+vif_dbp_centered <- lm(
+  DBP_mean ~ BMI_centered * Age_centered +
+    BMI_centered * RIAGENDR,
+  data = nhanes_dbp
+)
+
+vif(vif_dbp_centered)
+```
+Multicollinearity was assessed using the Variance Inflation Factor (VIF). Initially, high VIF values were observed for age, sex and the interaction terms. To reduce non-essential multicollinearity, BMI was centered around its mean. After centering, all VIF values ranged from 1.00 to 1.56, indicating no evidence of problematic multicollinearity among the predictors in either model.
