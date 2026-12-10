@@ -232,7 +232,7 @@ nhanes %>%
     age_group = cut(
       RIDAGEYR,
       breaks = c(-1, 17, 39, 59, 80),
-      labels = c("0-17", "18-39", "40-59", "60-80")
+      labels = c("0-17", "18-39", "40-59", "60+")
     )
   ) %>%
   group_by(age_group) %>%
@@ -747,4 +747,14 @@ des_adults <- subset(des, RIDAGEYR >= 20)
 ```{r}
 # Save the adult dataset for further analysis
 #write.csv(nhanes_adults,"NHANES_adults_preprocessed.csv",row.names = FALSE)
+```
+
+```{r}
+# Save the final preprocessed dataset (full sample, keeps factor labels)
+saveRDS(nhanes_clean, "NHANES_preprocessed.rds")
+
+# Check that it works
+x <- readRDS("NHANES_preprocessed.rds")
+dim(x)                 # should equal dim(nhanes_clean)
+levels(x$DMDEDUC2)     # labels should still be there
 ```

@@ -1,0 +1,452 @@
+---
+title: "STATISTICAL ANALYSIS: BMI AND BLOOD PRESSURE IN US ADULTS (NHANES)"
+output: html_document
+    toc: true
+    toc_float: true
+    df_print: paged
+date: "2026-12-09"
+---
+
+**Research question:** To what extent is BMI associated with systolic and diastolic
+blood pressure in US adults, and does this association differ by age and gender?
+
+
+# 0. SETUP
+
+```{r setup}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+install.packages(c("survey", "car"))
+library(car)
+library(tidyverse)
+library(survey)
+
+# Needed for subgroups: avoids errors when a stratum has only one PSU
+options(survey.lonely.psu = "adjust")
+
+nhanes_clean <- readRDS("NHANES_preprocessed.rds")
+```
+
+# 1. PREPARE VARIABLES AND DEFINE THE ANALYSIS SAMPLE
+
+## 1.1 Derived variables
+
+```{r prepare}
+# Keep only examined participants (the exam weight is 0 or NA for the others;
+# they have no BMI or BP and contribute nothing)
+nhanes_an <- nhanes_clean %>%
+  filter(!is.na(WTMEC2YR), WTMEC2YR > 0) %>%
+  mutate(
+    # Education as an unordered factor: an ordered factor would give
+    # polynomial contrasts that are hard to interpret in a regression
+    DMDEDUC2 = factor(DMDEDUC2, ordered = FALSE),
+
+    # Centred and rescaled predictors
+    # bmi5: 0 = BMI 25, +1 = 5 kg/m2 higher -> BMI coefficient is mmHg per 5 kg/m2
+    # age_c: 0 = 50 years, +1 = 10 years older
+    bmi5  = (BMXBMI - 25) / 5,
+    age_c = (RIDAGEYR - 50) / 10,
+
+    # Age groups for stratified results
+    age_grp = cut(RIDAGEYR, breaks = c(19, 39, 59, Inf),
+                  labels = c("20-39", "40-59", "60+")),
+
+    # Alternative BP outcome for sensitivity analysis: readings 2 and 3 only
+    SBP_mean23 = ifelse(!is.na(BPXOSY2) & !is.na(BPXOSY3),
+                        (BPXOSY2 + BPXOSY3) / 2, NA_real_),
+    DBP_mean23 = ifelse(!is.na(BPXODI2) & !is.na(BPXODI3),
+                        (BPXODI2 + BPXODI3) / 2, NA_real_)
+  )
+
+# Pregnancy (optional variable; 1 = pregnant)
+if ("RIDEXPRG" %in% names(nhanes_an)) {
+  nhanes_an <- nhanes_an %>%
+    mutate(not_pregnant = is.na(RIDEXPRG) | RIDEXPRG != 1)
+} else {
+  nhanes_an$not_pregnant <- TRUE
+  message("RIDEXPRG not in dataset: pregnant women cannot be excluded.")
+}
+
+# Blood pressure medication (optional variable)
+# Assumption: BPQ050A = 1 means currently taking medication for high BP.
+# Everyone else (2, 7, 9 or not asked) is treated as "No". Verify in the codebook.
+has_bpmed <- "BPQ050A" %in% names(nhanes_an)
+if (has_bpmed) {
+  nhanes_an <- nhanes_an %>%
+    mutate(on_bpmed = factor(ifelse(!is.na(BPQ050A) & BPQ050A == 1, "Yes", "No"),
+                             levels = c("No", "Yes")))
+} else {
+  message("BPQ050A not in dataset: BP medication cannot be handled.")
+}
+
+# Covariates used in all adjusted models
+covars <- c("RIDRETH1", "DMDEDUC2", "ALQ111")
+if (has_bpmed) covars <- c(covars, "on_bpmed")
+covars
+```
+
+## 1.2 Sample flow (how many participants are excluded at each step)
+
+```{r flow}
+a1 <- nhanes_an
+a2 <- a1 %>% filter(RIDAGEYR >= 20)
+a3 <- a2 %>% filter(not_pregnant)
+a4 <- a3 %>% filter(!is.na(BMXBMI), !is.na(SBP_mean), !is.na(DBP_mean))
+a5 <- a4 %>% filter(if_all(all_of(c("RIAGENDR", covars)), ~ !is.na(.x)))
+
+flow <- tibble(
+  step = c("Examined participants (WTMEC2YR > 0)",
+           "Age >= 20",
+           "Not pregnant",
+           "BMI, SBP and DBP available",
+           "Covariates complete (final sample)"),
+  n = c(nrow(a1), nrow(a2), nrow(a3), nrow(a4), nrow(a5))
+) %>%
+  mutate(excluded = lag(n) - n)
+flow
+
+# Flag the final sample
+nhanes_an <- nhanes_an %>% mutate(in_sample = SEQN %in% a5$SEQN)
+```
+
+## 1.3 Survey design
+
+The design is built on all examined participants, and the analysis sample is then
+selected with `subset()` on the design. Do not filter the data first, because that gives wrong variance estimates.
+
+```{r design}
+des <- svydesign(
+  id      = ~SDMVPSU,
+  strata  = ~SDMVSTRA,
+  weights = ~WTMEC2YR,
+  nest    = TRUE,
+  data    = nhanes_an
+)
+
+des_s <- subset(des, in_sample)          # design for all models
+dat_s <- nhanes_an %>% filter(in_sample) # plain data for plots and diagnostics
+
+nrow(dat_s)
+```
+
+# 2. TABLE 1: WEIGHTED DESCRIPTIVES
+
+```{r table1}
+vars_cont <- ~ RIDAGEYR + BMXBMI + SBP_mean + DBP_mean
+
+# Unweighted number of participants
+table(dat_s$RIAGENDR)
+
+# Weighted mean (SE), overall and by sex
+as.data.frame(svymean(vars_cont, des_s))
+svyby(vars_cont, ~RIAGENDR, des_s, svymean, vartype = "se") %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2)))
+
+# Weighted proportions of the categorical covariates, by sex
+svyby(reformulate(covars), ~RIAGENDR, des_s, svymean, vartype = "se") %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3)))
+```
+
+# 3. VISUALISE THE RELATIONSHIP
+
+Descriptive plots (unweighted). The smoother shows whether the relationship is
+roughly linear and whether the slope differs between groups.
+
+```{r plots, fig.width=9, fig.height=6}
+plot_df <- dat_s %>%
+  select(BMXBMI, RIAGENDR, age_grp, SBP_mean, DBP_mean) %>%
+  pivot_longer(c(SBP_mean, DBP_mean), names_to = "outcome", values_to = "bp")
+
+# By sex
+ggplot(plot_df, aes(BMXBMI, bp)) +
+  geom_point(alpha = 0.15, size = 0.6) +
+  geom_smooth(method = "gam", formula = y ~ s(x, bs = "cs"), colour = "red") +
+  facet_grid(outcome ~ RIAGENDR, scales = "free_y") +
+  labs(x = "BMI (kg/m2)", y = "Blood pressure (mmHg)",
+       title = "BMI vs blood pressure, by sex") +
+  theme_classic()
+
+# By age group
+ggplot(plot_df, aes(BMXBMI, bp)) +
+  geom_point(alpha = 0.15, size = 0.6) +
+  geom_smooth(method = "gam", formula = y ~ s(x, bs = "cs"), colour = "red") +
+  facet_grid(outcome ~ age_grp, scales = "free_y") +
+  labs(x = "BMI (kg/m2)", y = "Blood pressure (mmHg)",
+       title = "BMI vs blood pressure, by age group") +
+  theme_classic()
+```
+
+# 4. UNADJUSTED ASSOCIATION
+
+```{r crude}
+# Correlations (unweighted, exploratory)
+cor_tab <- map_dfr(c("SBP_mean", "DBP_mean"), function(y) {
+  p <- cor.test(dat_s$BMXBMI, dat_s[[y]], method = "pearson")
+  s <- cor.test(dat_s$BMXBMI, dat_s[[y]], method = "spearman", exact = FALSE)
+  tibble(outcome = y,
+         pearson = unname(p$estimate),   pearson_p = p$p.value,
+         spearman = unname(s$estimate),  spearman_p = s$p.value)
+})
+cor_tab
+
+# Helper: extract the BMI slope (mmHg per 5 kg/m2) from a svyglm model
+bmi_row <- function(model, outcome, group, term = "bmi5") {
+  ci <- confint(model)[term, ]
+  tibble(
+    outcome  = outcome,
+    group    = group,
+    estimate = unname(coef(model)[term]),
+    lower    = unname(ci[1]),
+    upper    = unname(ci[2]),
+    p        = summary(model)$coefficients[term, "Pr(>|t|)"]
+  )
+}
+
+# Crude (unadjusted) survey-weighted slopes
+m_crude_sbp <- svyglm(SBP_mean ~ bmi5, design = des_s)
+m_crude_dbp <- svyglm(DBP_mean ~ bmi5, design = des_s)
+
+res_crude <- bind_rows(
+  bmi_row(m_crude_sbp, "SBP", "Crude"),
+  bmi_row(m_crude_dbp, "DBP", "Crude")
+)
+res_crude
+```
+
+# 5. MAIN ADJUSTED MODELS
+
+Survey-weighted linear regression. The BMI coefficient is the difference in mean
+blood pressure (mmHg) per 5 kg/m2 higher BMI, adjusted for age, sex and the covariates.
+
+```{r main-models}
+f_sbp <- reformulate(c("bmi5", "age_c", "RIAGENDR", covars), response = "SBP_mean")
+f_dbp <- reformulate(c("bmi5", "age_c", "RIAGENDR", covars), response = "DBP_mean")
+
+m_sbp <- svyglm(f_sbp, design = des_s)
+m_dbp <- svyglm(f_dbp, design = des_s)
+
+summary(m_sbp)
+summary(m_dbp)
+
+res_overall <- bind_rows(
+  bmi_row(m_sbp, "SBP", "Adjusted, all adults"),
+  bmi_row(m_dbp, "DBP", "Adjusted, all adults")
+)
+res_overall
+```
+
+# 6. EFFECT MODIFICATION BY SEX AND AGE
+
+## 6.1 Interaction models and tests
+
+```{r interaction}
+f_sbp_int <- reformulate(c("bmi5 * RIAGENDR", "bmi5 * age_c", covars),
+                         response = "SBP_mean")
+f_dbp_int <- reformulate(c("bmi5 * RIAGENDR", "bmi5 * age_c", covars),
+                         response = "DBP_mean")
+
+m_sbp_int <- svyglm(f_sbp_int, design = des_s)
+m_dbp_int <- svyglm(f_dbp_int, design = des_s)
+
+summary(m_sbp_int)
+summary(m_dbp_int)
+
+# Wald tests of the interaction terms (design-based)
+p_int <- tibble(
+  outcome     = rep(c("SBP", "DBP"), each = 2),
+  interaction = rep(c("BMI x sex", "BMI x age"), times = 2),
+  p = c(regTermTest(m_sbp_int, "bmi5:RIAGENDR")$p,
+        regTermTest(m_sbp_int, "bmi5:age_c")$p,
+        regTermTest(m_dbp_int, "bmi5:RIAGENDR")$p,
+        regTermTest(m_dbp_int, "bmi5:age_c")$p)
+) %>%
+  # 2 outcomes x 2 interactions = 4 tests
+  mutate(p_bonferroni = pmin(1, p * 4))
+p_int
+```
+
+```{r interaction-exploratory, eval=FALSE}
+# Optional and exploratory: does the BMI slope depend on age differently by sex?
+# Set eval = TRUE to run. Interpret with caution (many comparisons).
+m_sbp_3way <- svyglm(reformulate(c("bmi5 * RIAGENDR * age_c", covars), "SBP_mean"),
+                     design = des_s)
+regTermTest(m_sbp_3way, "bmi5:RIAGENDR:age_c")
+```
+
+## 6.2 Stratified BMI slopes
+
+```{r stratified}
+# Fits the adjusted model within each level of a stratifying variable.
+# `drop` removes terms that are constant within the strata.
+strat_slopes <- function(outcome, strat_var, drop = character(0)) {
+  f  <- reformulate(setdiff(c("bmi5", "age_c", "RIAGENDR", covars), drop), outcome)
+  lv <- levels(des_s$variables[[strat_var]])
+  map_dfr(lv, function(l) {
+    d <- des_s[which(des_s$variables[[strat_var]] == l), ]
+    m <- svyglm(f, design = d)
+    bmi_row(m, sub("_mean", "", outcome), l) %>% mutate(strat = strat_var)
+  })
+}
+
+res_strat <- bind_rows(
+  strat_slopes("SBP_mean", "RIAGENDR", drop = "RIAGENDR"),
+  strat_slopes("DBP_mean", "RIAGENDR", drop = "RIAGENDR"),
+  strat_slopes("SBP_mean", "age_grp"),   # age_c stays in as a continuous adjustment
+  strat_slopes("DBP_mean", "age_grp")
+)
+res_strat
+```
+
+```{r forest, fig.width=8, fig.height=5}
+res_strat %>%
+  mutate(group = factor(group, levels = rev(c("Male", "Female",
+                                              "20-39", "40-59", "60+")))) %>%
+  ggplot(aes(x = estimate, y = group, xmin = lower, xmax = upper)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange() +
+  facet_grid(strat ~ outcome, scales = "free_y", space = "free_y") +
+  labs(x = "Change in blood pressure (mmHg) per 5 kg/m2 BMI (95% CI)", y = NULL,
+       title = "BMI-blood pressure slope by sex and age group") +
+  theme_classic()
+```
+
+## 6.3 Predicted blood pressure by BMI, sex and age
+
+Predictions from the interaction models, with the other covariates held at their
+most common level (or the median).
+
+```{r predictions, fig.width=9, fig.height=6}
+bmi_range <- quantile(dat_s$BMXBMI, c(0.01, 0.99))
+
+mode_val <- function(x) {
+  if (is.numeric(x)) median(x)
+  else x[which(x == names(which.max(table(x))))[1]]
+}
+ref_tbl <- map(set_names(covars), ~ mode_val(dat_s[[.x]])) %>% as_tibble()
+
+grid <- expand_grid(
+  bmi_value = seq(bmi_range[1], bmi_range[2], length.out = 30),
+  age       = c(30, 50, 70),
+  RIAGENDR  = factor(levels(dat_s$RIAGENDR), levels = levels(dat_s$RIAGENDR))
+) %>%
+  mutate(bmi5 = (bmi_value - 25) / 5, age_c = (age - 50) / 10) %>%
+  bind_cols(ref_tbl)
+
+grid$SBP <- as.numeric(predict(m_sbp_int, newdata = grid, se.fit = FALSE))
+grid$DBP <- as.numeric(predict(m_dbp_int, newdata = grid, se.fit = FALSE))
+
+grid %>%
+  pivot_longer(c(SBP, DBP), names_to = "outcome", values_to = "predicted") %>%
+  ggplot(aes(bmi_value, predicted, colour = factor(age))) +
+  geom_line(linewidth = 1) +
+  facet_grid(outcome ~ RIAGENDR, scales = "free_y") +
+  labs(x = "BMI (kg/m2)", y = "Predicted blood pressure (mmHg)", colour = "Age (years)",
+       title = "Predicted blood pressure by BMI, sex and age") +
+  theme_classic()
+```
+
+# 7. MODEL DIAGNOSTICS
+
+Diagnostics are run on unweighted `lm()` versions of the same models, because
+diagnostic tools for `svyglm` are limited. They check the model structure, and the
+survey-based inference above does not depend on them.
+
+```{r diagnostics, fig.width=9, fig.height=8}
+lm_sbp <- lm(f_sbp, data = dat_s)
+lm_dbp <- lm(f_dbp, data = dat_s)
+
+# Residuals vs fitted, Q-Q plot, scale-location, Cook's distance / leverage
+par(mfrow = c(2, 2)); plot(lm_sbp)
+par(mfrow = c(2, 2)); plot(lm_dbp)
+par(mfrow = c(1, 1))
+
+# Multicollinearity (GVIF; values above about 5 are a concern)
+car::vif(lm_sbp)
+
+# Linearity: is a spline for BMI or age better than a straight line?
+lm_sbp_ns <- lm(update(f_sbp, . ~ . - bmi5 - age_c +
+                         splines::ns(bmi5, 3) + splines::ns(age_c, 3)),
+                data = dat_s)
+anova(lm_sbp, lm_sbp_ns)
+
+lm_dbp_ns <- lm(update(f_dbp, . ~ . - bmi5 - age_c +
+                         splines::ns(bmi5, 3) + splines::ns(age_c, 3)),
+                data = dat_s)
+anova(lm_dbp, lm_dbp_ns)
+```
+
+Interpretation: with thousands of participants, the F-tests will almost always be
+significant for small non-linearity. Judge the size of the curvature from the plots
+in section 3 and the predictions in section 6.3 as well.
+
+# 8. SENSITIVITY ANALYSES
+
+Does the BMI slope change when the sample or the definitions change?
+
+```{r sensitivity}
+q <- quantile(dat_s$BMXBMI, c(0.01, 0.99))
+
+des_trim <- subset(des_s, BMXBMI >= q[1] & BMXBMI <= q[2])
+des_23   <- subset(des_s, !is.na(SBP_mean23) & !is.na(DBP_mean23))
+if (has_bpmed) des_nomed <- subset(des_s, on_bpmed == "No")
+
+run_sens <- function(f, outcome, alt_outcome) {
+  fit <- function(formula, design, label) {
+    bmi_row(svyglm(formula, design = design), outcome, label)
+  }
+  out <- bind_rows(
+    fit(f, des_s, "Main model"),
+    fit(f, des_trim, "BMI p1-p99 only"),
+    fit(update(f, as.formula(paste(alt_outcome, "~ ."))), des_23,
+        "BP from readings 2 and 3 only"),
+    fit(update(f, . ~ . - age_c + splines::ns(age_c, 3)), des_s,
+        "Spline for age")
+  )
+  if (has_bpmed) {
+    out <- bind_rows(
+      out,
+      fit(update(f, . ~ . - on_bpmed), des_nomed, "Excluding BP medication users")
+    )
+  }
+  out
+}
+
+sens_tab <- bind_rows(
+  run_sens(f_sbp, "SBP", "SBP_mean23"),
+  run_sens(f_dbp, "DBP", "DBP_mean23")
+)
+sens_tab
+```
+
+# 9. SUMMARY OF RESULTS
+
+```{r summary}
+summary_tab <- bind_rows(
+  res_crude,
+  res_overall,
+  res_strat %>% select(-strat)
+) %>%
+  mutate(across(c(estimate, lower, upper), ~ round(.x, 2)),
+         p = signif(p, 3))
+
+knitr::kable(summary_tab,
+             caption = "BMI slope: mmHg change in blood pressure per 5 kg/m2 BMI")
+
+knitr::kable(p_int, digits = 4,
+             caption = "Tests of effect modification (Wald, survey-weighted)")
+```
+
+# 10. INTERPRETATION AND LIMITATIONS
+
+Fill in after reviewing the results:
+
+- **Size and direction of the association:** (mmHg per 5 kg/m2 for SBP and DBP)
+- **Effect modification by sex:** (interaction p-value, and how the slopes differ)
+- **Effect modification by age:** (interaction p-value, and how the slopes differ)
+- **Robustness:** (do the sensitivity analyses in section 8 change the conclusion?)
+- **Limitations:**
+  - Cross-sectional design: association, not causation.
+  - Blood pressure measured in a single session with an oscillometric device.
+  - Complete-case analysis (missing data assumed to be unrelated to BP after adjustment).
+  - Possible residual confounding (e.g. diet, physical activity, smoking, if not included).
+  - BMI does not distinguish fat mass from muscle mass.
+  - Age is top-coded at 80.
