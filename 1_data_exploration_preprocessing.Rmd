@@ -129,27 +129,36 @@ summary(participant_missing$missing_percentage)
 ```{r}
 # Select variables relevant to our research question
 nhanes %>%
-  select(
-    RIDAGEYR,
-    RIAGENDR,
-    BMXBMI,
-    BPXOSY1, BPXOSY2, BPXOSY3,
-    BPXODI1, BPXODI2, BPXODI3
-  ) %>%
-  summary()
-
-# Check missing values in the main variables
-nhanes %>%
-  summarise(
-    missing_age = sum(is.na(RIDAGEYR)),
-    missing_BMI = sum(is.na(BMXBMI)),
-    missing_SBP1 = sum(is.na(BPXOSY1)),
-    missing_DBP1 = sum(is.na(BPXODI1)),
-    missing_SBP2 = sum(is.na(BPXOSY2)),
-    missing_DBP2 = sum(is.na(BPXODI2)),
-    missing_SBP3 = sum(is.na(BPXOSY3)),
-    missing_DBP3 = sum(is.na(BPXODI3))
+  select(missing_age = RIDAGEYR,
+    missing_BMI = BMXBMI,
+    missing_SBP1 = BPXOSY1,
+    missing_DBP1 = BPXODI1,
+    missing_SBP2 = BPXOSY2,
+    missing_DBP2 = BPXODI2,
+    missing_SBP3 = BPXOSY3,
+    missing_DBP3 = BPXODI3
   )
+# Row 1 = count, row 2 = percentage
+n_missing <- colSums(is.na(main_vars))
+pct_missing <- round(100 * colMeans(is.na(main_vars)), 1)
+
+missing_table <- rbind(
+  "Missing (n)" = n_missing,
+  "Missing (%)" = pct_missing
+)
+
+missing_table
+
+#visualisation of missing data per variable
+par(mar = c(7, 4, 3, 1))
+bp <- barplot(pct_missing,
+              las = 2,
+              col = "steelblue",
+              ylim = c(0, max(pct_missing) * 1.15 + 1),
+              ylab = "Missing (%)",
+              main = "Missing data per variable")
+text(bp, pct_missing, labels = paste0(pct_missing, "%"), pos = 3, cex = 0.8)
+
 ```
 
 # 5. EXPLORE VARIABLE DISTRIBUTIONS
@@ -231,7 +240,7 @@ nhanes %>%
   mutate(
     age_group = cut(
       RIDAGEYR,
-      breaks = c(-1, 17, 39, 59, 80),
+      breaks = c(-1, 17, 39, 59, Inf),
       labels = c("0-17", "18-39", "40-59", "60+")
     )
   ) %>%
