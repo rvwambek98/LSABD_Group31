@@ -7,8 +7,7 @@ output: html_document
 date: "2026-12-09"
 ---
 
-**Research question:** To what extent is BMI associated with systolic and diastolic
-blood pressure in US adults, and does this association differ by age and gender?
+**Research question:** To what extent is BMI associated with systolic and diastolic blood pressure in US adults, and does this association differ by age and gender?
 
 
 # 0. SETUP
@@ -31,17 +30,12 @@ nhanes_clean <- readRDS("NHANES_preprocessed.rds")
 ## 1.1 Derived variables
 
 ```{r prepare}
-# Keep only examined participants (the exam weight is 0 or NA for the others;
-# they have no BMI or BP and contribute nothing)
+# Keep only examined participants (the exam weight (WTMEC2YR) is 0 or NA for the others; # they have no BMI or BP and contribute nothing)
 nhanes_an <- nhanes_clean %>%
   filter(!is.na(WTMEC2YR), WTMEC2YR > 0) %>%
   mutate(
-    # Education as an unordered factor: an ordered factor would give
-    # polynomial contrasts that are hard to interpret in a regression
-    DMDEDUC2 = factor(DMDEDUC2, ordered = FALSE),
-
     # Centred and rescaled predictors
-    # bmi5: 0 = BMI 25, +1 = 5 kg/m2 higher -> BMI coefficient is mmHg per 5 kg/m2
+    # bmi5: 0 = BMI 25, +1 = 5 kg/m2 higher -> BMI coefficient is          mmHg per 5 kg/m2
     # age_c: 0 = 50 years, +1 = 10 years older
     bmi5  = (BMXBMI - 25) / 5,
     age_c = (RIDAGEYR - 50) / 10,
@@ -50,7 +44,7 @@ nhanes_an <- nhanes_clean %>%
     age_grp = cut(RIDAGEYR, breaks = c(19, 39, 59, Inf),
                   labels = c("20-39", "40-59", "60+")),
 
-    # Alternative BP outcome for sensitivity analysis: readings 2 and 3 only
+    # Alternative BP outcome for sensitivity analysis: readings 2 and       3 only
     SBP_mean23 = ifelse(!is.na(BPXOSY2) & !is.na(BPXOSY3),
                         (BPXOSY2 + BPXOSY3) / 2, NA_real_),
     DBP_mean23 = ifelse(!is.na(BPXODI2) & !is.na(BPXODI3),
@@ -79,7 +73,7 @@ if (has_bpmed) {
 }
 
 # Covariates used in all adjusted models
-covars <- c("RIDRETH1", "DMDEDUC2", "ALQ111")
+covars <- c("RIDRETH3")
 if (has_bpmed) covars <- c(covars, "on_bpmed")
 covars
 ```
@@ -110,8 +104,7 @@ nhanes_an <- nhanes_an %>% mutate(in_sample = SEQN %in% a5$SEQN)
 
 ## 1.3 Survey design
 
-The design is built on all examined participants, and the analysis sample is then
-selected with `subset()` on the design. Do not filter the data first, because that gives wrong variance estimates.
+The design is built on all examined participants, and the analysis sample is then selected with `subset()` on the design. Do not filter the data first, because that gives wrong variance estimates.
 
 ```{r design}
 des <- svydesign(
@@ -148,8 +141,7 @@ svyby(reformulate(covars), ~RIAGENDR, des_s, svymean, vartype = "se") %>%
 
 # 3. VISUALISE THE RELATIONSHIP
 
-Descriptive plots (unweighted). The smoother shows whether the relationship is
-roughly linear and whether the slope differs between groups.
+Descriptive plots (unweighted). The smoother shows whether the relationship is roughly linear and whether the slope differs between groups.
 
 ```{r plots, fig.width=9, fig.height=6}
 plot_df <- dat_s %>%
@@ -186,6 +178,7 @@ cor_tab <- map_dfr(c("SBP_mean", "DBP_mean"), function(y) {
          pearson = unname(p$estimate),   pearson_p = p$p.value,
          spearman = unname(s$estimate),  spearman_p = s$p.value)
 })
+
 cor_tab
 
 # Helper: extract the BMI slope (mmHg per 5 kg/m2) from a svyglm model
@@ -201,7 +194,7 @@ bmi_row <- function(model, outcome, group, term = "bmi5") {
   )
 }
 
-# Crude (unadjusted) survey-weighted slopes
+# Crude (unadjusted) survey-weighted slopes (simple regression: BMI as the only predictor, so no age, sex or other variates)
 m_crude_sbp <- svyglm(SBP_mean ~ bmi5, design = des_s)
 m_crude_dbp <- svyglm(DBP_mean ~ bmi5, design = des_s)
 
@@ -214,8 +207,7 @@ res_crude
 
 # 5. MAIN ADJUSTED MODELS
 
-Survey-weighted linear regression. The BMI coefficient is the difference in mean
-blood pressure (mmHg) per 5 kg/m2 higher BMI, adjusted for age, sex and the covariates.
+Survey-weighted linear regression. The BMI coefficient is the difference in mean blood pressure (mmHg) per 5 kg/m2 higher BMI, adjusted for age, sex and the covariates.
 
 ```{r main-models}
 f_sbp <- reformulate(c("bmi5", "age_c", "RIAGENDR", covars), response = "SBP_mean")
