@@ -1,0 +1,624 @@
+---
+title: "2_Multivariable_Model"
+output: html_notebook
+---
+# 1. Loading the preprocessed dataset
+```{r}
+library(tidyverse)
+nhanes_adults <- read_csv("NHANES_adults_preprocessed.csv")
+dim(nhanes_adults)
+```
+
+# 2. Check research variables
+```{r}
+# Variables relevant to our research question
+research_variables <- c(
+  "BMXBMI",
+  "SBP_mean",
+  "DBP_mean",
+  "RIDAGEYR",
+  "RIAGENDR",
+  "RIDRETH1",
+  "DMDEDUC2",
+  "ALQ111",
+  "SDMVSTRA",
+  "SDMVPSU",
+  "WTMEC2YR"
+)
+
+# Check whether all variables are present
+research_variables %in% names(nhanes_adults)
+
+# Display the data types of these variables
+nhanes_adults %>%
+  select(all_of(research_variables)) %>%
+  glimpse()
+```
+# 3. Check missing values
+```{r}
+# Count missing values for each research variable
+nhanes_adults %>%
+  summarise(
+    across(
+      all_of(research_variables),
+      ~ sum(is.na(.))
+    )
+  ) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "Variable",
+    values_to = "Missing_values"
+  ) %>%
+  arrange(desc(Missing_values))
+```
+The highest proportion of missing values was observed for alcohol consumption (2578; 33.0%), followed by systolic and diastolic blood pressure (1952; 25.0%) and BMI (1839; 23.5%). Education had very few missing values (26; 0.3%), while age, sex and race/ethnicity had no missing values. These missing values may reduce the sample size available for subsequent analyses. 
+
+# 4. Determine available sample size
+```{r}
+# Variables included in the basic model
+basic_variables <- c(
+  "BMXBMI",
+  "RIDAGEYR",
+  "RIAGENDR"
+)
+
+# Additional variables in the extended model
+extended_variables <- c(
+  "BMXBMI",
+  "RIDAGEYR",
+  "RIAGENDR",
+  "DMDEDUC2",
+  "RIDRETH1",
+  "ALQ111"
+)
+
+# Calculate the number of complete observations
+# for each model and each blood pressure outcome
+
+sample_sizes <- tibble(
+  Model = c(
+    "Basic model",
+    "Basic model",
+    "Extended model",
+    "Extended model"
+  ),
+  Outcome = c(
+    "SBP_mean",
+    "DBP_mean",
+    "SBP_mean",
+    "DBP_mean"
+  ),
+  N = c(
+    sum(complete.cases(
+      nhanes_adults[, c(basic_variables, "SBP_mean")]
+    ) & nhanes_adults$WTMEC2YR > 0),
+
+    sum(complete.cases(
+      nhanes_adults[, c(basic_variables, "DBP_mean")]
+    ) & nhanes_adults$WTMEC2YR > 0),
+
+    sum(complete.cases(
+      nhanes_adults[, c(extended_variables, "SBP_mean")]
+    ) & nhanes_adults$WTMEC2YR > 0),
+
+    sum(complete.cases(
+      nhanes_adults[, c(extended_variables, "DBP_mean")]
+    ) & nhanes_adults$WTMEC2YR > 0)
+  )
+)
+
+# Display the results
+sample_sizes
+```
+The basic model included 5,800 participants (74.3% of the original adult sample), while the extended model included 5,108 participants (65.4%). Adding education, race/ethnicity and alcohol consumption reduced the sample size by 692 participants (11.9% compared with the basic model). Both blood pressure outcomes had identical sample sizes.
+
+# 5. Descriptive statistics
+```{r}
+# Select participants with complete data
+# for the basic model and positive MEC weights
+nhanes_basic <- nhanes_adults %>%
+  filter(
+    WTMEC2YR > 0,
+    complete.cases(BMXBMI, SBP_mean, DBP_mean,
+                   RIDAGEYR, RIAGENDR)
+  )
+
+# Calculate descriptive statistics
+descriptive_stats <- nhanes_basic %>%
+  summarise(
+    across(
+      c(BMXBMI, SBP_mean, DBP_mean, RIDAGEYR),
+      list(
+        N = ~sum(!is.na(.)),
+        Mean = ~mean(., na.rm = TRUE),
+        SD = ~sd(., na.rm = TRUE),
+        Median = ~median(., na.rm = TRUE),
+        Min = ~min(., na.rm = TRUE),
+        Max = ~max(., na.rm = TRUE)
+      )
+    )
+  )
+
+# Display results
+descriptive_stats
+
+```
+The descriptive analysis included 5,800 participants. The mean BMI was 29.73 (SD = 7.15), mean systolic blood pressure was 122.86 mmHg (SD = 17.96), and mean diastolic blood pressure was 74.77 mmHg (SD = 10.96). The mean age was 53.84 years (SD = 17.09). Differences between means and medians suggest potential skewness in some variables.
+
+
+# 6. Visualizing the distributions
+## 6.1 Histograms
+```{r}
+# Convert the selected variables into long format
+nhanes_long <- nhanes_basic %>%
+  select(BMXBMI, SBP_mean, DBP_mean, RIDAGEYR) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "Variable",
+    values_to = "Value"
+  )
+
+# Create histograms
+ggplot(nhanes_long, aes(x = Value)) +
+  geom_histogram(
+    bins = 30,
+    fill = "steelblue",
+    color = "black"
+  ) +
+  facet_wrap(
+    ~Variable,
+    scales = "free"
+  ) +
+  theme_classic() +
+  labs(
+    title = "Distribution of BMI, Blood Pressure and Age",
+    x = "Value",
+    y = "Frequency"
+  )
+```
+## 6.2 Boxplots
+```{r}
+ggplot(nhanes_long, aes(x = Variable, y = Value)) +
+  geom_boxplot(
+    fill = "lightblue",
+    outlier.color = "red"
+  ) +
+  facet_wrap(
+    ~Variable,
+    scales = "free"
+  ) +
+  theme_classic() +
+  labs(
+    title = "Boxplots of BMI, Blood Pressure and Age",
+    x = "Variable",
+    y = "Value"
+  )
+```
+The histograms showed that BMI and systolic blood pressure were right-skewed, while diastolic blood pressure was approximately bell-shaped. Age showed a non-normal distribution, with a noticeable peak at 80 years, likely reflecting NHANES age top-coding. Boxplots identified several potential outliers in BMI and both blood pressure measurements. These observations will be retained unless further investigation indicates that they are invalid.
+
+# 7. BMI and blood pressure relationship
+```{r}
+# Relationship between BMI and systolic blood pressure
+
+ggplot(nhanes_basic, aes(x = BMXBMI, y = SBP_mean)) +
+  geom_point(alpha = 0.25) +
+  geom_smooth(method = "lm", se = TRUE, color = "red") +
+  theme_classic() +
+  labs(
+    title = "Relationship between BMI and Systolic Blood Pressure",
+    x = "BMI (kg/m²)",
+    y = "Systolic blood pressure (mmHg)"
+  )
+
+# Relationship between BMI and diastolic blood pressure
+
+ggplot(nhanes_basic, aes(x = BMXBMI, y = DBP_mean)) +
+  geom_point(alpha = 0.25) +
+  geom_smooth(method = "lm", se = TRUE, color = "red") +
+  theme_classic() +
+  labs(
+    title = "Relationship between BMI and Diastolic Blood Pressure",
+    x = "BMI (kg/m²)",
+    y = "Diastolic blood pressure (mmHg)"
+  )
+```
+The scatterplots suggest a very weak linear association between BMI and systolic blood pressure, whereas a clearer positive association appears between BMI and diastolic blood pressure. However, substantial variability is observed in both outcomes. These preliminary relationships are unadjusted and require further investigation using multivariable regression models.
+
+
+
+# 8. CHECK NHANES SURVEY DESIGN
+```{r}
+# 1. Check which NHANES survey cycle is included
+nhanes_adults %>%
+  count(SDDSRVYR)
+
+# 2. Check the distribution of MEC weights
+summary(nhanes_adults$WTMEC2YR)
+
+# 3. Count participants with zero and positive MEC weights
+nhanes_adults %>%
+  summarise(
+    Total_participants = n(),
+    Zero_weights = sum(WTMEC2YR == 0),
+    Positive_weights = sum(WTMEC2YR > 0)
+  )
+
+# 4. Count the number of strata and PSUs
+nhanes_adults %>%
+  summarise(
+    Number_of_strata = n_distinct(SDMVSTRA),
+    Number_of_PSU = n_distinct(
+      interaction(SDMVSTRA, SDMVPSU)
+    )
+  )
+
+# 5. Check the number of PSUs within each stratum
+nhanes_adults %>%
+  distinct(SDMVSTRA, SDMVPSU) %>%
+  count(SDMVSTRA, name = "Number_of_PSU")
+```
+The NHANES survey design consisted of 15 strata and 30 primary sampling units (PSUs), with two PSUs per stratum. The dataset included 7,809 adult participants, of whom 6,064 (77.6%) had positive MEC examination weights and 1,745 (22.4%) had zero weights. The survey design variables (SDMVSTRA, SDMVPSU and WTMEC2YR) were retained to account for stratification, clustering and unequal sampling probabilities in subsequent analyses.
+
+
+# STEP 9: VERIFY MEC PARTICIPATION
+```{r}
+# Compare interview/examination status with MEC weights
+
+nhanes_adults %>%
+  group_by(RIDSTATR) %>%
+  summarise(
+    Participants = n(),
+    Zero_weights = sum(WTMEC2YR == 0),
+    Positive_weights = sum(WTMEC2YR > 0),
+    .groups = "drop"
+  )
+```
+The verification showed that all 1,745 participants with RIDSTATR = 1 (interview only) had zero MEC examination weights, whereas all 6,064 participants with RIDSTATR = 2 (interview and MEC examination) had positive weights. This confirms that the zero weights correspond to participants who did not undergo MEC examinations. Therefore, only participants with positive MEC weights were included in the weighted BMI and blood pressure analyses.
+
+# STEP 10: DEFINE NHANES SURVEY DESIGN
+```{r}
+# Install survey package if not already installed
+# install.packages("survey")
+
+library(survey)
+
+# Keep participants with positive MEC weights
+nhanes_mec <- nhanes_adults %>%
+  filter(WTMEC2YR > 0)
+
+# Define the NHANES survey design
+nhanes_design <- svydesign(
+  id = ~SDMVPSU,
+  strata = ~SDMVSTRA,
+  weights = ~WTMEC2YR,
+  data = nhanes_mec,
+  nest = TRUE
+)
+
+# Display survey design information
+nhanes_design
+```
+The NHANES survey design was defined using the MEC examination weights (WTMEC2YR), primary sampling units (SDMVPSU) and sampling strata (SDMVSTRA). Participants without MEC examinations were excluded from the analytical dataset. The resulting survey design object allows subsequent regression models to account for the complex sampling structure, providing more appropriate population estimates and standard errors.
+
+# 11. MULTIVARIABLE REGRESSION - SBP
+```{r}
+# Select participants with complete data
+# for all variables in the model
+
+nhanes_sbp <- nhanes_mec %>%
+  filter(
+    complete.cases(
+      SBP_mean,
+      BMXBMI,
+      RIDAGEYR,
+      RIAGENDR
+    )
+  )
+
+# Define the survey design for the SBP analysis
+sbp_design <- svydesign(
+  id = ~SDMVPSU,
+  strata = ~SDMVSTRA,
+  weights = ~WTMEC2YR,
+  data = nhanes_sbp,
+  nest = TRUE
+)
+
+# Fit the survey-weighted linear regression model
+model_sbp <- svyglm(
+  SBP_mean ~ BMXBMI + RIDAGEYR + RIAGENDR,
+  design = sbp_design
+)
+
+# Display regression results
+summary(model_sbp)
+
+# Calculate 95% confidence intervals
+confint(model_sbp, level = 0.95)
+```
+The survey-weighted multiple linear regression showed a statistically significant positive association between BMI and systolic blood pressure (β = 0.135, p = 0.00252). This indicates that each one-unit increase in BMI was associated with an average increase of 0.135 mmHg in systolic blood pressure, after adjusting for age and sex. Age (β = 0.402, p < 0.001) and male sex (β = 5.759, p < 0.001) were also positively associated with systolic blood pressure. These findings suggest that BMI is independently associated with SBP, although the estimated effect size is relatively small.
+
+The 95% confidence interval for BMI ranged from 0.058 to 0.213 mmHg per BMI unit, indicating a statistically significant positive association with systolic blood pressure. Age (95% CI: 0.368–0.436) and male sex (95% CI: 4.665–6.853) were also positively associated with systolic blood pressure. All confidence intervals excluded zero.
+
+# 13. MULTIVARIABLE REGRESSION - DBP
+```{r}
+# Select participants with complete data
+# for all variables in the model
+nhanes_dbp <- nhanes_mec %>%
+  filter(
+    complete.cases(
+      DBP_mean,
+      BMXBMI,
+      RIDAGEYR,
+      RIAGENDR
+    )
+  )
+
+# Define the survey design for the DBP analysis
+dbp_design <- svydesign(
+  id = ~SDMVPSU,
+  strata = ~SDMVSTRA,
+  weights = ~WTMEC2YR,
+  data = nhanes_dbp,
+  nest = TRUE
+)
+
+# Fit the survey-weighted linear regression model
+model_dbp <- svyglm(
+  DBP_mean ~ BMXBMI + RIDAGEYR + RIAGENDR,
+  design = dbp_design
+)
+
+# Display regression results
+summary(model_dbp)
+
+# Calculate 95% confidence intervals
+confint(model_dbp, level = 0.95)
+```
+The survey-weighted multiple linear regression showed a statistically significant positive association between BMI and diastolic blood pressure (β = 0.385 mmHg per BMI unit, p < 0.001), after adjusting for age and sex. Age (β = 0.022, p = 0.002) and male sex (β = 2.415, p < 0.001) were also positively associated with DBP. The association between BMI and DBP was stronger than the corresponding association observed for systolic blood pressure.
+
+# STEP 14: INTERACTION ANALYSIS - SBP
+```{r}
+# Fit a survey-weighted regression model
+# including interactions between BMI and age,
+# and BMI and sex
+
+model_sbp_interaction <- svyglm(
+  SBP_mean ~ BMXBMI * RIDAGEYR +
+    BMXBMI * RIAGENDR,
+  design = sbp_design
+)
+
+# Display regression results
+summary(model_sbp_interaction)
+```
+The interaction analysis suggested a statistically significant negative interaction between BMI and age (β = -0.0062, p = 0.00347), indicating that the positive association between BMI and systolic blood pressure becomes weaker with increasing age. No statistically significant interaction was observed between BMI and sex (β = 0.0447, p = 0.442). Formal joint Wald tests will be used to assess the interaction terms.
+
+# STEP 15: FORMAL INTERACTION TESTS - SBP
+```{r}
+# Test the interaction between BMI and age
+test_age_sbp <- regTermTest(
+  model_sbp_interaction,
+  ~BMXBMI:RIDAGEYR
+)
+
+# Test the interaction between BMI and sex
+test_sex_sbp <- regTermTest(
+  model_sbp_interaction,
+  ~BMXBMI:RIAGENDR
+)
+
+# Display results
+test_age_sbp
+test_sex_sbp
+```
+The Wald tests confirmed a statistically significant interaction between BMI and age (F = 14.46, p = 0.00347), indicating that the association between BMI and systolic blood pressure becomes weaker with increasing age. However, no statistically significant interaction was found between BMI and sex (F = 0.64, p = 0.442). These findings suggest that age, but not sex, modifies the association between BMI and systolic blood pressure.
+
+
+# STEP 16: CENTER AGE AND REFIT SBP MODEL
+```{r}
+# Center age around 50 years
+nhanes_sbp <- nhanes_sbp %>%
+  mutate(
+    Age_centered = RIDAGEYR - 50
+  )
+
+# Recreate survey design using centered age
+sbp_design_centered <- svydesign(
+  id = ~SDMVPSU,
+  strata = ~SDMVSTRA,
+  weights = ~WTMEC2YR,
+  data = nhanes_sbp,
+  nest = TRUE
+)
+
+# Fit interaction model with centered age
+model_sbp_centered <- svyglm(
+  SBP_mean ~ BMXBMI * Age_centered +
+    BMXBMI * RIAGENDR,
+  design = sbp_design_centered
+)
+
+# Display results
+summary(model_sbp_centered)
+
+# Test interactions again
+regTermTest(
+  model_sbp_centered,
+  ~BMXBMI:Age_centered
+)
+
+regTermTest(
+  model_sbp_centered,
+  ~BMXBMI:RIAGENDR
+)
+```
+After centering age around 50 years, the BMI coefficient represented the association between BMI and systolic blood pressure among females aged 50 years (β = 0.096, p = 0.0258). A significant negative interaction between BMI and age was observed (β = -0.0062, p = 0.00347), indicating that the positive association between BMI and systolic blood pressure becomes weaker with increasing age. No significant interaction between BMI and sex was found (β = 0.0447, p = 0.442). Age centering improved the interpretability of the model coefficients without changing the interaction results.
+
+
+# STEP 17: VISUALIZE BMI-AGE INTERACTION - SBP
+```{r}
+nhanes_sbp <- nhanes_sbp %>%
+  mutate(
+    RIAGENDR = factor(
+      RIAGENDR,
+      levels = c("Female", "Male")
+    )
+  )
+```
+```{r}
+sbp_design_centered <- svydesign(
+  id = ~SDMVPSU,
+  strata = ~SDMVSTRA,
+  weights = ~WTMEC2YR,
+  data = nhanes_sbp,
+  nest = TRUE
+)
+
+model_sbp_centered <- svyglm(
+  SBP_mean ~ BMXBMI * Age_centered +
+    BMXBMI * RIAGENDR,
+  design = sbp_design_centered
+)
+
+summary(model_sbp_centered)
+```
+```{r}
+prediction_data <- expand.grid(
+  BMXBMI = seq(18, 50, by = 1),
+  Age_centered = c(-20, 0, 20),
+  RIAGENDR = factor(
+    c("Female", "Male"),
+    levels = c("Female", "Male")
+  )
+)
+
+# Calculate predicted systolic blood pressure
+prediction_data$Predicted_SBP <- predict(
+  model_sbp_centered,
+  newdata = prediction_data,
+  type = "response"
+)
+
+# Create age groups for the plot
+prediction_data$Age_group <- factor(
+  prediction_data$Age_centered,
+  levels = c(-20, 0, 20),
+  labels = c("30 years", "50 years", "70 years")
+)
+
+# Create the plot
+ggplot(
+  prediction_data,
+  aes(
+    x = BMXBMI,
+    y = Predicted_SBP,
+    color = RIAGENDR
+  )
+) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~Age_group) +
+  theme_classic() +
+  labs(
+    title = "Predicted systolic blood pressure across BMI values",
+    subtitle = "Adjusted for age and sex using survey-weighted regression",
+    x = "BMI (kg/m²)",
+    y = "Predicted systolic blood pressure (mmHg)",
+    color = "Sex"
+  )
+```
+The predicted values illustrate a positive association between BMI and systolic blood pressure at younger ages. However, this association becomes weaker with increasing age and is nearly absent at 70 years. This pattern is consistent with the statistically significant negative interaction between BMI and age (p = 0.00347). In contrast, the interaction between BMI and sex was not statistically significant (p = 0.442), indicating insufficient evidence that the association between BMI and systolic blood pressure differs between males and females. Overall, age appears to modify the association between BMI and systolic blood pressure, whereas sex does not show a significant modifying effect.
+
+The figure displays predicted systolic blood pressure values derived from the regression model, rather than directly measured values. Predictions are shown for BMI values ranging from 18 to 50 kg/m² and for ages 30, 50 and 70 years. These findings indicate that age modifies the association between BMI and systolic blood pressure, whereas sex does not show a significant modifying effect. However, since this study uses cross-sectional data, the observed associations should not be interpreted as causal relationships.
+
+#18. prepare DBP-interaction model
+```{r}
+nhanes_dbp <- nhanes_dbp %>%
+  mutate(
+    RIAGENDR = factor(
+      RIAGENDR,
+      levels = c("Female", "Male")
+    ),
+    Age_centered = RIDAGEYR - 50
+  )
+dbp_design_centered <- svydesign(
+  id = ~SDMVPSU,
+  strata = ~SDMVSTRA,
+  weights = ~WTMEC2YR,
+  data = nhanes_dbp,
+  nest = TRUE
+)
+table(nhanes_dbp$RIAGENDR, useNA = "ifany")
+```
+# 19. execute DBP interactionmodel 
+```{r}
+model_dbp_interaction <- svyglm(
+  DBP_mean ~ BMXBMI * Age_centered +
+    BMXBMI * RIAGENDR,
+  design = dbp_design_centered
+)
+
+summary(model_dbp_interaction)
+# Test the interaction between BMI and age
+regTermTest(
+  model_dbp_interaction,
+  ~BMXBMI:Age_centered
+)
+
+# Test the interaction between BMI and sex
+regTermTest(
+  model_dbp_interaction,
+  ~BMXBMI:RIAGENDR
+)
+```
+The survey-weighted interaction analysis showed significant interactions between BMI and both age (β = -0.0097, p = 0.000211) and sex (β = 0.0978, p = 0.015844). The negative BMI-by-age interaction indicates that the positive association between BMI and diastolic blood pressure becomes weaker with increasing age. The positive BMI-by-sex interaction indicates that this association is stronger in males than in females.
+
+These findings suggest that both age and sex modify the association between BMI and diastolic blood pressure. Since the analysis is based on cross-sectional data, these associations should not be interpreted as causal relationships.
+```{r}
+# Create prediction dataset
+prediction_data_dbp <- expand.grid(
+  BMXBMI = seq(18, 50, by = 1),
+  Age_centered = c(-20, 0, 20),
+  RIAGENDR = factor(
+    c("Female", "Male"),
+    levels = c("Female", "Male")
+  )
+)
+
+# Calculate predicted diastolic blood pressure
+prediction_data_dbp$Predicted_DBP <- predict(
+  model_dbp_interaction,
+  newdata = prediction_data_dbp,
+  type = "response"
+)
+
+# Create age groups
+prediction_data_dbp$Age_group <- factor(
+  prediction_data_dbp$Age_centered,
+  levels = c(-20, 0, 20),
+  labels = c("30 years", "50 years", "70 years")
+)
+
+# Create the plot
+ggplot(
+  prediction_data_dbp,
+  aes(
+    x = BMXBMI,
+    y = Predicted_DBP,
+    color = RIAGENDR
+  )
+) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~Age_group) +
+  theme_classic() +
+  labs(
+    title = "Predicted diastolic blood pressure across BMI values",
+    subtitle = "Adjusted for age and sex using survey-weighted regression",
+    x = "BMI (kg/m²)",
+    y = "Predicted diastolic blood pressure (mmHg)",
+    color = "Sex"
+  )
+```
+The predicted values illustrate a positive association between BMI and diastolic blood pressure across all three age groups. However, this association becomes weaker with increasing age, as shown by the less steep slopes at older ages. Furthermore, the association between BMI and diastolic blood pressure is stronger in males than in females. These patterns are consistent with the statistically significant interactions between BMI and age (β = -0.0097, p = 0.000211) and between BMI and sex (β = 0.0978, p = 0.015844).
+
+The figure displays predicted diastolic blood pressure values derived from the regression model, rather than directly measured values. Predictions are shown for BMI values ranging from 18 to 50 kg/m² and for ages 30, 50 and 70 years. Overall, both age and sex appear to modify the association between BMI and diastolic blood pressure. However, since this study uses cross-sectional data, these associations should not be interpreted as causal relationships.
