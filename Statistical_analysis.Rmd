@@ -1,0 +1,237 @@
+---
+title: "BMI and blood pressure in US adults (NHANES): statistical analysis"
+output:
+  html_document:
+    toc: true
+---
+
+# 0. Setup
+
+```{r setup}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = FALSE)
+library(tidyverse)
+library(car)
+library(survey)
+library(glmnet)
+library(ranger)
+```
+
+# 1. Load the data
+
+```{r load}
+# Load the NHANES dataset
+nhanes <- read.csv("NHANES_20212023_merged_filtered.csv")
+
+# Load the CodeBook dataset
+codebook <- read.csv("NHANES_20212023_codebook_filtered.csv", fileEncoding = "Windows-1252", stringsAsFactors = FALSE)
+
+dim(nhanes)
+names(nhanes)
+```
+
+# 2.1 Variables
+
+<!--
+sbp, dbp: mean of the three readings (NaN if all three are missing).
+bmi5: BMI per 5 kg/m2, centred at 25. age10: age per 10 years, centred at 50. Centring makes the coefficients easier to interpret.
+included: TRUE for adults with complete data.
+
+Results: only 5805 met the criteria (BMI, BP measurements, 20+, and gender and race)
+-->
+
+```{r variables}
+data_var <- nhanes %>%
+  mutate(
+    sbp    = rowMeans(pick(BPXOSY1, BPXOSY2, BPXOSY3), na.rm = TRUE),
+    dbp    = rowMeans(pick(BPXODI1, BPXODI2, BPXODI3), na.rm = TRUE),
+    bmi5   = (BMXBMI - 25) / 5,
+    age10  = (RIDAGEYR - 50) / 10,
+    agegrp = cut(RIDAGEYR, c(19, 39, 59, Inf),
+                 labels = c("20-39", "40-59", "60+")),
+    gender = factor(RIAGENDR, levels = c(1, 2), labels = c("Male", "Female")),
+    race   = factor(RIDRETH3, levels = c(3, 1, 2, 4, 6, 7),
+                    labels = c("NH White", "Mexican American", "Other Hispanic",
+                               "NH Black", "NH Asian", "Other/Multiracial")),
+    included = RIDAGEYR >= 20 & !is.na(sbp) & !is.na(dbp) &
+      !is.na(BMXBMI) & !is.na(gender) & !is.na(race)
+  )
+
+table(data_var$race, useNA = "ifany")
+table(data_var$included)
+```
+
+# 2.2 Multivariable model
+
+## Survey design
+
+<!--
+NHANES is not a simple random sample. svydesign() describes the clusters (PSU), strata and examination weights. Subsetting AFTER building the design keeps the standard errors correct.
+-->
+
+```{r design}
+full_design <- svydesign(id = ~SDMVPSU, strata = ~SDMVSTRA,
+                         weights = ~WTMEC2YR, nest = TRUE, data = data_var)
+adults <- subset(full_design, included)
+df_d <- degf(adults)
+```
+
+## Models
+
+<!--
+One model per outcome. I(age10^2) allows a curved age effect.
+bmi5:age10 and bmi5:gender answer "does the association differ?".
+The bmi5 coefficient on its own applies to men aged 50.
+-->
+
+```{r models}
+m_sbp <- svyglm(sbp ~ bmi5 + age10 + I(age10^2) + gender + race +
+                  bmi5:age10 + bmi5:gender + age10:gender, design = adults)
+m_dbp <- update(m_sbp, dbp ~ .)
+
+summary(m_sbp, df.resid = df_d)
+summary(m_dbp, df.resid = df_d)
+```
+
+## Interaction tests
+
+<!--
+Wald tests. A small p-value means the BMI slope differs by age or by gender.
+-->
+
+```{r interactions}
+regTermTest(m_sbp, ~ bmi5:age10, df = df_d)
+regTermTest(m_sbp, ~ bmi5:gender, df = df_d)
+regTermTest(m_dbp, ~ bmi5:age10, df = df_d)
+regTermTest(m_dbp, ~ bmi5:gender, df = df_d)
+regTermTest(m_sbp, ~ race, df = df_d)
+```
+
+## Diagnostics
+
+<!--
+Residual plots should show no clear pattern. vif() checks collinearity, using a model without interactions.
+-->
+
+```{r diagnostics}
+plot(as.numeric(fitted(m_sbp)), as.numeric(resid(m_sbp)),
+     xlab = "Fitted SBP", ylab = "Residual"); abline(h = 0)
+plot(as.numeric(fitted(m_dbp)), as.numeric(resid(m_dbp)),
+     xlab = "Fitted DBP", ylab = "Residual"); abline(h = 0)
+vif(svyglm(sbp ~ bmi5 + age10 + gender + race, design = adults))
+```
+
+# 2.3 Multiple testing
+
+<!--
+The BMI slope is estimated separately in 3 age groups x 2 genders x 2 outcomes = 12 tests. More tests means more chance of false positives.
+Bonferroni and Holm control the family-wise error rate; Benjamini-Hochberg (BH) controls the false discovery rate.
+-->
+
+```{r multiple-testing}
+tests <- expand.grid(outcome = c("sbp", "dbp"),
+                     gender = levels(data_var$gender),
+                     agegrp = levels(data_var$agegrp),
+                     stringsAsFactors = FALSE)
+
+one_test <- function(outcome, g, a) {
+  d <- subset(adults, gender == g & agegrp == a)
+  fit <- svyglm(reformulate(c("bmi5", "age10", "race"), outcome), design = d)
+  co <- summary(fit, df.resid = degf(d))$coefficients["bmi5", ]
+  data.frame(slope = co[[1]], se = co[[2]], p = co[[4]])
+}
+
+res <- bind_cols(tests,
+                 bind_rows(Map(one_test, tests$outcome, tests$gender,
+                               tests$agegrp))) %>%
+  mutate(p_bonferroni = p.adjust(p, "bonferroni"),
+         p_holm       = p.adjust(p, "holm"),
+         p_BH         = p.adjust(p, "BH"))
+res
+```
+
+# 2.4 Machine learning
+
+## Training and test set
+
+<!--
+80% of adults train the models and 20% test them on unseen data.
+set.seed() makes the split reproducible.
+-->
+
+```{r split}
+ml <- data_var %>%
+  filter(included, WTMEC2YR > 0) %>%
+  select(sbp, dbp, bmi = BMXBMI, age = RIDAGEYR, gender, race,
+         wt = WTMEC2YR) %>%
+  droplevels()
+
+set.seed(123)
+idx   <- sample(nrow(ml), floor(0.8 * nrow(ml)))
+train <- ml[idx, ]
+test  <- ml[-idx, ]
+train$w <- train$wt / mean(train$wt)
+```
+
+## Fit and compare
+
+<!--
+Linear regression with and without BMI shows what BMI adds.
+LASSO shrinks unimportant coefficients to zero (penalty chosen by 10-fold CV). Random forest captures non-linear effects; its settings are tuned with the out-of-bag error. RMSE and MAE: lower is better. R2: higher is better.
+-->
+
+```{r ml}
+metrics <- function(obs, pred, w) {
+  e <- obs - pred
+  data.frame(
+    RMSE = sqrt(weighted.mean(e^2, w)),
+    MAE  = weighted.mean(abs(e), w),
+    R2   = 1 - sum(w * e^2) / sum(w * (obs - weighted.mean(obs, w))^2)
+  )
+}
+
+fit_models <- function(outcome) {
+  y <- train[[outcome]]
+  f <- reformulate(c("bmi", "age", "gender", "race"), outcome)
+
+  lm_full  <- lm(f, data = train, weights = w)
+  lm_nobmi <- lm(update(f, . ~ . - bmi), data = train, weights = w)
+  
+  lm_age2 <- lm(update(f, . ~ . + I(age^2)), data = train, weights = w)
+  lm_age2_nobmi <- lm(update(f, . ~ . - bmi + I(age^2)), data = train, weights = w)
+
+  xf  <- ~ (bmi + age + gender)^2 + I(bmi^2) + I(age^2) + race
+  xtr <- model.matrix(xf, train)[, -1]
+  xte <- model.matrix(xf, test)[, -1]
+  lasso <- cv.glmnet(xtr, y, weights = train$w, alpha = 1, nfolds = 10)
+
+  grid <- expand.grid(mtry = 1:3, node = c(10, 50, 100, 200))
+  grid$oob <- mapply(function(m, n) {
+    ranger(f, data = train, case.weights = train$w, mtry = m,
+           min.node.size = n, seed = 123)$prediction.error
+  }, grid$mtry, grid$node)
+  best <- grid[which.min(grid$oob), ]
+  rf <- ranger(f, data = train, case.weights = train$w,
+               mtry = best$mtry, min.node.size = best$node,
+               importance = "permutation", seed = 123)
+
+  preds <- list(
+    "Linear, no BMI"        = predict(lm_nobmi, test),
+    "Linear"                = predict(lm_full, test),
+    "Linear + age², no BMI" = predict(lm_age2_nobmi, test),
+    "Linear + age²"         = predict(lm_age2, test),
+    "LASSO"                 = as.numeric(predict(lasso, xte, s = "lambda.1se")),
+    "Random forest"         = predict(rf, test)$predictions
+  )
+
+  list(results = bind_rows(
+         lapply(preds, function(p) metrics(test[[outcome]], p, test$wt)),
+         .id = "model"),
+       importance = rf$variable.importance)
+}
+
+fit_models("sbp")
+fit_models("dbp")
+
+fit_models("dbp")$results
+```
+
