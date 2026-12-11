@@ -1,0 +1,531 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+This is an [R Markdown](http://rmarkdown.rstudio.com) Notebook. When you execute code within the notebook, the results appear beneath the code. 
+
+Try executing this chunk by clicking the *Run* button within the chunk or by placing your cursor inside it and pressing *Ctrl+Shift+Enter*. 
+
+```{r}
+# 0. Setup
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = FALSE)
+library(tidyverse)
+library(car)
+library(survey)
+library(glmnet)
+library(ranger)
+```
+
+# 1. Load the data
+
+```{r}
+# Load the NHANES dataset
+nhanes <- read.csv("NHANES_20212023_merged_filtered.csv")
+
+# Load the CodeBook dataset
+codebook <- read.csv("NHANES_20212023_codebook_filtered.csv",
+                     fileEncoding = "Windows-1252",
+                     stringsAsFactors = FALSE)
+
+dim(nhanes)
+names(nhanes)
+```
+
+# 2.1 Variables
+
+<!--
+sbp, dbp: mean of the three readings (NaN if all three are missing).
+bmi5: BMI per 5 kg/m2, centred at 25. age10: age per 10 years, centred at 50. Centring makes the coefficients easier to interpret.
+included: TRUE for adults with complete data.
+
+Results: only 5805 met the criteria (BMI, BP measurements, 20+, and gender and race)
+-->
+
+```{r}
+data_var <- nhanes %>%
+  mutate(
+    sbp    = rowMeans(pick(BPXOSY1, BPXOSY2, BPXOSY3), na.rm = TRUE),
+    dbp    = rowMeans(pick(BPXODI1, BPXODI2, BPXODI3), na.rm = TRUE),
+    bmi5   = (BMXBMI - 25) / 5,
+    age10  = (RIDAGEYR - 50) / 10,
+    agegrp = cut(RIDAGEYR, c(19, 39, 59, Inf),
+                 labels = c("20-39", "40-59", "60+")),
+    gender = factor(RIAGENDR, levels = c(1, 2), labels = c("Male", "Female")),
+    race   = factor(RIDRETH3, levels = c(3, 1, 2, 4, 6, 7),
+                    labels = c("NH White", "Mexican American", "Other Hispanic",
+                               "NH Black", "NH Asian", "Other/Multiracial")),
+    included = RIDAGEYR >= 20 & !is.na(sbp) & !is.na(dbp) &
+      !is.na(BMXBMI) & !is.na(gender) & !is.na(race)
+  )
+
+table(data_var$race, useNA = "ifany")
+table(data_var$included)
+```
+
+# 2.4 Machine learning
+
+## Training, validation and test set
+
+<!--
+60% of adults are used to train the models, 20% for validation and model selection, and 20% for final evaluation on unseen data.
+set.seed() makes the split reproducible.
+-->
+
+```{r}
+ml <- data_var %>%
+  filter(included, WTMEC2YR > 0) %>%
+  select(sbp, dbp, bmi = BMXBMI, age = RIDAGEYR, gender, race,
+         wt = WTMEC2YR) %>%
+  droplevels()
+
+# Split the data into training (60%), validation (20%) and test (20%)
+set.seed(123)
+
+n <- nrow(ml)
+
+idx_train <- sample(seq_len(n), floor(0.60 * n))
+
+remaining <- setdiff(seq_len(n), idx_train)
+
+idx_valid <- sample(remaining, floor(0.50 * length(remaining)))
+
+idx_test <- setdiff(remaining, idx_valid)
+
+train <- ml[idx_train, ]
+valid <- ml[idx_valid, ]
+test  <- ml[idx_test, ]
+
+# Normalize training weights
+train$w <- train$wt / mean(train$wt)
+
+# Check the distribution of samples
+data.frame(
+  Dataset = c("Training", "Validation", "Test"),
+  Samples = c(nrow(train), nrow(valid), nrow(test)),
+  Percentage = round(
+    100 * c(nrow(train), nrow(valid), nrow(test)) / n,
+    1
+  )
+)
+```
+
+## Fit and compare
+
+<!-- Linear regression with and without BMI shows what BMI adds. LASSO shrinks unimportant coefficients to zero (penalty chosen by 10-fold CV). Random forest captures non-linear effects; its settings are tuned using the validation set. RMSE and MAE: lower is better. R2: higher is better. The test set is only used for final evaluation. -->
+
+```{r}
+metrics <- function(obs, pred, w) {
+  e <- obs - pred
+  data.frame(
+    RMSE = sqrt(weighted.mean(e^2, w)),
+    MAE  = weighted.mean(abs(e), w),
+    R2   = 1 - sum(w * e^2) / sum(w * (obs - weighted.mean(obs, w))^2)
+  )
+}
+
+fit_models <- function(outcome) {
+  y <- train[[outcome]]
+  f <- reformulate(c("bmi", "age", "gender", "race"), outcome)
+
+  lm_full  <- lm(f, data = train, weights = w)
+  lm_nobmi <- lm(update(f, . ~ . - bmi), data = train, weights = w)
+  
+  lm_age2 <- lm(update(f, . ~ . + I(age^2)), data = train, weights = w)
+  lm_age2_nobmi <- lm(update(f, . ~ . - bmi + I(age^2)), data = train, weights = w)
+
+  # LASSO regression
+  xf  <- ~ (bmi + age + gender)^2 + I(bmi^2) + I(age^2) + race
+  xtr <- model.matrix(xf, train)[, -1]
+  xva <- model.matrix(xf, valid)[, -1]
+  xte <- model.matrix(xf, test)[, -1]
+
+  lasso <- cv.glmnet(
+    xtr, y,
+    weights = train$w,
+    alpha = 1,
+    nfolds = 10
+  )
+
+  # Random forest tuning using the validation set
+  grid <- expand.grid(mtry = 1:3, node = c(10, 50, 100, 200))
+
+  grid$validation_rmse <- mapply(function(m, n) {
+
+    rf_temp <- ranger(
+      f, data = train,
+      case.weights = train$w,
+      mtry = m,
+      min.node.size = n,
+      seed = 123
+    )
+
+    pred_valid <- predict(rf_temp, valid)$predictions
+
+    metrics(
+      valid[[outcome]],
+      pred_valid,
+      valid$wt
+    )$RMSE
+
+  }, grid$mtry, grid$node)
+
+  # Select the best random forest settings
+  best <- grid[which.min(grid$validation_rmse), ]
+
+  # Fit final random forest using the selected settings
+  rf <- ranger(
+    f, data = train,
+    case.weights = train$w,
+    mtry = best$mtry,
+    min.node.size = best$node,
+    importance = "permutation",
+    seed = 123
+  )
+
+  # Predictions on validation data
+  preds_valid <- list(
+    "Linear, no BMI"        = predict(lm_nobmi, valid),
+    "Linear"                = predict(lm_full, valid),
+    "Linear + age², no BMI" = predict(lm_age2_nobmi, valid),
+    "Linear + age²"         = predict(lm_age2, valid),
+    "LASSO"                 = as.numeric(predict(lasso, xva, s = "lambda.1se")),
+    "Random forest"         = predict(rf, valid)$predictions
+  )
+
+  # Predictions on test data
+  preds_test <- list(
+    "Linear, no BMI"        = predict(lm_nobmi, test),
+    "Linear"                = predict(lm_full, test),
+    "Linear + age², no BMI" = predict(lm_age2_nobmi, test),
+    "Linear + age²"         = predict(lm_age2, test),
+    "LASSO"                 = as.numeric(predict(lasso, xte, s = "lambda.1se")),
+    "Random forest"         = predict(rf, test)$predictions
+  )
+
+  # Evaluate models on validation data
+  validation_results <- bind_rows(
+    lapply(preds_valid, function(p) {
+      metrics(valid[[outcome]], p, valid$wt)
+    }),
+    .id = "model"
+  )
+
+  # Evaluate models on test data
+  test_results <- bind_rows(
+    lapply(preds_test, function(p) {
+      metrics(test[[outcome]], p, test$wt)
+    }),
+    .id = "model"
+  )
+
+  list(
+    validation_results = validation_results,
+    test_results = test_results,
+    results = test_results,
+    importance = rf$variable.importance,
+    predictions = preds_test,
+    predictions_valid = preds_valid,
+    models = list(
+      lm_full = lm_full,
+      lm_nobmi = lm_nobmi,
+      lm_age2 = lm_age2,
+      lm_age2_nobmi = lm_age2_nobmi,
+      lasso = lasso,
+      rf = rf
+    ),
+    coefficients = list(
+      linear = coef(lm_full),
+      lasso = coef(lasso, s = "lambda.1se")
+    ),
+    tuning = grid
+  )
+}
+
+# Fit models for systolic and diastolic blood pressure
+sbp_results <- fit_models("sbp")
+dbp_results <- fit_models("dbp")
+
+# Display validation results
+sbp_results$validation_results
+dbp_results$validation_results
+
+# Display final test results
+sbp_results$test_results
+dbp_results$test_results
+```
+
+## Inspect fitted model parameters
+
+### Linear regression coefficients
+
+```{r}
+# SBP
+summary(sbp_results$models$lm_full)
+
+# DBP
+summary(dbp_results$models$lm_full)
+```
+
+### LASSO coefficients
+
+```{r}
+# SBP
+sbp_results$coefficients$lasso
+
+# DBP
+dbp_results$coefficients$lasso
+```
+
+### Random forest variable importance
+
+```{r}
+# SBP
+sort(sbp_results$importance, decreasing = TRUE)
+
+# DBP
+sort(dbp_results$importance, decreasing = TRUE)
+```
+
+## Compare model performance
+
+### Validation performance
+
+```{r}
+validation_performance <- bind_rows(
+  mutate(sbp_results$validation_results, outcome = "SBP"),
+  mutate(dbp_results$validation_results, outcome = "DBP")
+)
+
+validation_performance
+```
+
+### Final test performance
+
+```{r}
+performance <- bind_rows(
+  mutate(sbp_results$test_results, outcome = "SBP"),
+  mutate(dbp_results$test_results, outcome = "DBP")
+)
+
+performance
+```
+
+### RMSE comparison
+
+```{r}
+ggplot(performance,
+       aes(x = reorder(model, RMSE),
+           y = RMSE,
+           fill = outcome)) +
+  geom_col(position = "dodge") +
+  coord_flip() +
+  labs(
+    title = "Comparison of model performance",
+    subtitle = "Root Mean Squared Error (RMSE)",
+    x = "Model",
+    y = "RMSE",
+    fill = "Outcome"
+  ) +
+  theme_minimal()
+```
+
+### MAE comparison
+
+```{r}
+ggplot(performance,
+       aes(x = reorder(model, MAE),
+           y = MAE,
+           fill = outcome)) +
+  geom_col(position = "dodge") +
+  coord_flip() +
+  labs(
+    title = "Comparison of model performance",
+    subtitle = "Mean Absolute Error (MAE)",
+    x = "Model",
+    y = "MAE",
+    fill = "Outcome"
+  ) +
+  theme_minimal()
+```
+
+### R-squared comparison
+
+```{r}
+ggplot(performance,
+       aes(x = reorder(model, R2),
+           y = R2,
+           fill = outcome)) +
+  geom_col(position = "dodge") +
+  coord_flip() +
+  labs(
+    title = "Comparison of model performance",
+    subtitle = "R-squared",
+    x = "Model",
+    y = "R-squared",
+    fill = "Outcome"
+  ) +
+  theme_minimal()
+```
+
+## Predicted versus observed values
+
+### Systolic blood pressure (SBP)
+
+```{r}
+sbp_predictions <- bind_rows(
+  lapply(names(sbp_results$predictions), function(model) {
+    data.frame(
+      observed = test$sbp,
+      predicted = sbp_results$predictions[[model]],
+      model = model
+    )
+  })
+)
+
+ggplot(sbp_predictions,
+       aes(x = observed, y = predicted)) +
+  geom_point(alpha = 0.3) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed"
+  ) +
+  facet_wrap(~ model) +
+  labs(
+    title = "Observed versus predicted SBP",
+    x = "Observed SBP (mmHg)",
+    y = "Predicted SBP (mmHg)"
+  ) +
+  theme_minimal()
+```
+
+### Diastolic blood pressure (DBP)
+
+```{r}
+dbp_predictions <- bind_rows(
+  lapply(names(dbp_results$predictions), function(model) {
+    data.frame(
+      observed = test$dbp,
+      predicted = dbp_results$predictions[[model]],
+      model = model
+    )
+  })
+)
+
+ggplot(dbp_predictions,
+       aes(x = observed, y = predicted)) +
+  geom_point(alpha = 0.3) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed"
+  ) +
+  facet_wrap(~ model) +
+  labs(
+    title = "Observed versus predicted DBP",
+    x = "Observed DBP (mmHg)",
+    y = "Predicted DBP (mmHg)"
+  ) +
+  theme_minimal()
+```
+
+## Random forest variable importance plots
+
+### SBP
+
+```{r}
+importance_sbp <- data.frame(
+  variable = names(sbp_results$importance),
+  importance = as.numeric(sbp_results$importance)
+)
+
+ggplot(importance_sbp,
+       aes(x = reorder(variable, importance),
+           y = importance)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Random forest variable importance for SBP",
+    x = "Variable",
+    y = "Permutation importance"
+  ) +
+  theme_minimal()
+```
+
+### DBP
+
+```{r}
+importance_dbp <- data.frame(
+  variable = names(dbp_results$importance),
+  importance = as.numeric(dbp_results$importance)
+)
+
+ggplot(importance_dbp,
+       aes(x = reorder(variable, importance),
+           y = importance)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Random forest variable importance for DBP",
+    x = "Variable",
+    y = "Permutation importance"
+  ) +
+  theme_minimal()
+```
+
+## Random forest tuning results
+
+```{r}
+# SBP
+sbp_results$tuning
+
+# DBP
+dbp_results$tuning
+```
+
+## Best performing models
+
+```{r}
+# Best model according to validation RMSE
+
+best_sbp <- sbp_results$validation_results %>%
+  arrange(RMSE) %>%
+  slice(1)
+
+best_dbp <- dbp_results$validation_results %>%
+  arrange(RMSE) %>%
+  slice(1)
+
+best_sbp
+best_dbp
+
+# Evaluate the selected models on the independent test set
+
+final_sbp <- sbp_results$test_results %>%
+  filter(model == best_sbp$model)
+
+final_dbp <- dbp_results$test_results %>%
+  filter(model == best_dbp$model)
+
+final_sbp
+final_dbp
+```
+
+## Conclusion
+
+The performance of the different machine learning models was evaluated using RMSE, MAE and R-squared.
+
+The dataset was divided into training (60%), validation (20%) and test (20%) sets.
+
+The training set was used to fit the models, while the validation set was used to compare model performance and select the best-performing models.
+
+The independent test set was used for the final evaluation of predictive performance.
+
+Linear regression, LASSO and random forest models were used to investigate the predictive performance of BMI, age, gender and race for systolic and diastolic blood pressure.
+
+Model coefficients, LASSO coefficients and random forest variable importance were examined to identify which explanatory variables contributed most to prediction.
+
+The best-performing models were selected based on validation RMSE and subsequently evaluated on the independent test set.
+
+The predicted-versus-observed plots were used to assess the agreement between predicted and actual blood pressure measurements.
