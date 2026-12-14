@@ -1,0 +1,1336 @@
+---
+title: "BMI and blood pressure across age and gender in US adults: A survey-weighted analysis of NHANES 2021–2023"
+author: "Group 31: Natalie Na & Fabio Standaert & Ruwe Vanwambeke & Yann Wojciechowski"
+output: 
+  html_document:
+    theme: paper
+    highlight: tango
+    code_folding: show
+    toc: true
+    number_sections: true
+    toc_float: true
+    toc_depth: 3
+---
+# Data exploration, preprocessing and quality control
+
+## Load packages and import the data
+We load the tidyverse, import the NHANES 2021–2023 data and codebook, keep a copy of the original data, and check the dimensions and ID uniqueness.
+```{r}
+library(tidyverse)
+library(ggplot2)
+theme_set(theme_classic())
+# Import NHANES dataset
+nhanes <- read_csv(
+  "NHANES_20212023_merged_filtered.csv",
+  show_col_types = FALSE
+)
+
+# Import codebook
+codebook <- read_csv(
+  "NHANES_20212023_codebook_filtered.csv",
+  show_col_types = FALSE
+)
+
+# Keep a copy of the original dataset
+nhanes_original <- nhanes
+
+# Check dataset dimensions
+dim(nhanes)
+
+# Check whether each participant has a unique ID
+anyDuplicated(nhanes$SEQN) == 0
+
+# Check dataset structure
+glimpse(nhanes)
+```
+Conclusion: The dataset contains 11,933 participants and 486 variables, and every participant has a unique ID.
+
+## Explore the dataset
+We count the variables per NHANES component and per data type, check that all variables appear in the codebook, and make a rough classification of variable types based on their labels.
+```{r}
+# Number of participants and variables
+nrow(nhanes)
+ncol(nhanes)
+
+# Number of variables per NHANES component
+codebook %>%
+  count(component, sort = TRUE)
+
+# Check the actual R data types
+table(sapply(nhanes, class))
+
+# Check whether all dataset variables are present in the codebook
+setdiff(names(nhanes), codebook$variable)
+
+# Create a variable overview using the codebook
+variable_overview <- codebook %>%
+  mutate(
+    variable_type = case_when(
+      grepl("ID|sequence number", label, ignore.case = TRUE) ~
+        "Nominal (identifier)",
+
+      grepl("gender|sex|race|ethnicity|marital|yes|no",
+            label, ignore.case = TRUE) ~
+        "Nominal",
+
+      grepl("education|rating|frequency|category",
+            label, ignore.case = TRUE) ~
+        "Ordinal",
+
+      grepl("age|number|count", label, ignore.case = TRUE) ~
+        "Discrete",
+
+      TRUE ~ "Continuous or needs codebook verification"
+    )
+  )
+
+# Summarise the estimated variable types
+variable_overview %>%
+  count(variable_type)
+
+# Display variable names and their descriptions
+head(variable_overview, 20)
+```
+Conclusion: Most variables (387 of 486) are laboratory measurements and all are documented in the codebook. The label-based classification is only approximate (372 variables still need codebook verification) and was used for orientation only.
+
+
+## Missing value analysis
+We calculate the percentage of missing values per variable and per NHANES component.
+```{r}
+# Calculate missing values per variable
+missing_summary <- tibble(
+  variable = names(nhanes),
+  missing_n = colSums(is.na(nhanes)),
+  missing_percentage = colMeans(is.na(nhanes)) * 100
+) %>%
+  left_join(codebook, by = c("variable" = "variable")) %>%
+  arrange(desc(missing_percentage))
+
+# Display variables with the most missing values
+head(missing_summary, 20)
+
+# Visualise the 20 variables with the most missing values
+missing_summary %>%
+  slice_max(missing_percentage, n = 20) %>%
+  ggplot(aes(
+    x = reorder(variable, missing_percentage),
+    y = missing_percentage
+  )) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Variables with the highest percentage of missing values",
+    x = "Variable",
+    y = "Missing values (%)"
+  ) +
+  theme_classic()
+
+# Calculate missingness per NHANES component
+missing_by_component <- missing_summary %>%
+  group_by(component) %>%
+  summarise(
+    median_missing = median(missing_percentage, na.rm = TRUE),
+    mean_missing = mean(missing_percentage, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(median_missing))
+
+missing_by_component
+
+# Visualise missingness per component
+ggplot(missing_by_component,
+       aes(x = reorder(component, median_missing),
+           y = median_missing)) +
+  geom_col(fill = "darkseagreen") +
+  coord_flip() +
+  labs(
+    title = "Missing values across NHANES components",
+    x = "NHANES component",
+    y = "Median missing values (%)"
+  ) +
+  theme_classic()
+```
+Conclusion: Missingness is substantial and structured: some variables are almost empty (e.g. head circumference), and the median missingness is highest for questionnaire variables (80%), followed by laboratory (41%), examination (37%) and demographic variables (17%). Many measurements were only collected in subsamples.
+
+## Explore important variables (for our research question)
+We summarise age, gender, BMI, blood pressure and the survey design variables.
+```{r}
+# Explore age
+summary(nhanes$RIDAGEYR)
+
+# Explore gender
+table(nhanes$RIAGENDR, useNA = "ifany")
+
+# Explore BMI
+summary(nhanes$BMXBMI)
+
+# Explore systolic blood pressure measurements
+summary(nhanes %>%
+          select(BPXOSY1, BPXOSY2, BPXOSY3))
+
+# Explore diastolic blood pressure measurements
+summary(nhanes %>%
+          select(BPXODI1, BPXODI2, BPXODI3))
+
+# Explore survey design variables
+summary(nhanes %>%
+          select(SDMVSTRA, SDMVPSU, WTINT2YR, WTMEC2YR))
+```
+Conclusion: Participants are aged 0–80 years (median 37), and 53% are female. BMI has a median of 26.4 (3,462 missing) and mean blood pressure is about 119/72 mmHg (about 4,400 missing).
+
+## Investigate missing values
+We plot the distributions of age, BMI, and systolic and diastolic blood pressure.
+```{r}
+# Age distribution
+ggplot(nhanes, aes(x = RIDAGEYR)) +
+  geom_histogram(bins = 30, fill = "steelblue",
+                 color = "black") +
+  labs(
+    title = "Distribution of age",
+    x = "Age (years)",
+    y = "Frequency"
+  ) +
+  theme_classic()
+
+# BMI distribution
+ggplot(nhanes, aes(x = BMXBMI)) +
+  geom_histogram(bins = 30, fill = "steelblue",
+                 color = "black") +
+  labs(
+    title = "Distribution of BMI",
+    x = "BMI (kg/m²)",
+    y = "Frequency"
+  ) +
+  theme_classic()
+
+# Systolic blood pressure distribution
+ggplot(nhanes, aes(x = BPXOSY1)) +
+  geom_histogram(bins = 30, fill = "steelblue",
+                 color = "black") +
+  labs(
+    title = "Distribution of systolic blood pressure",
+    x = "Systolic blood pressure (mmHg)",
+    y = "Frequency"
+  ) +
+  theme_classic()
+
+# Diastolic blood pressure distribution
+ggplot(nhanes, aes(x = BPXODI1)) +
+  geom_histogram(bins = 30, fill = "steelblue",
+                 color = "black") +
+  labs(
+    title = "Distribution of diastolic blood pressure",
+    x = "Diastolic blood pressure (mmHg)",
+    y = "Frequency"
+  ) +
+  theme_classic()
+```
+Conclusion: The plots exclude the participants with missing BMI (3,462) or blood pressure (4,416). Part of this missingness comes from children, since BMI is missing for fewer adults (1,839).
+
+## Check duplicates
+We check whether participant IDs occur more than once.
+```{r}
+# Check duplicated participant IDs
+sum(duplicated(nhanes$SEQN))
+
+# Check the number of unique participants
+n_distinct(nhanes$SEQN)
+
+# Check whether each participant has a unique ID
+anyDuplicated(nhanes$SEQN) == 0
+```
+Conclusion: There are no duplicates, so each row is one unique participant.
+
+## Outlier detection
+We apply the IQR rule (1.5 × IQR) to BMI and age and visualise BMI in a boxplot.
+```{r}
+# BMI: calculate IQR limits
+Q1 <- quantile(nhanes$BMXBMI, 0.25, na.rm = TRUE)
+Q3 <- quantile(nhanes$BMXBMI, 0.75, na.rm = TRUE)
+
+IQR_BMI <- IQR(nhanes$BMXBMI, na.rm = TRUE)
+
+lower_BMI <- Q1 - 1.5 * IQR_BMI
+upper_BMI <- Q3 + 1.5 * IQR_BMI
+
+# Identify potential BMI outliers
+BMI_outliers <- nhanes %>%
+  filter(
+    BMXBMI < lower_BMI |
+      BMXBMI > upper_BMI
+  )
+
+# Number of potential BMI outliers
+nrow(BMI_outliers)
+
+# Age: calculate IQR limits
+Q1_age <- quantile(nhanes$RIDAGEYR, 0.25, na.rm = TRUE)
+Q3_age <- quantile(nhanes$RIDAGEYR, 0.75, na.rm = TRUE)
+
+IQR_age <- IQR(nhanes$RIDAGEYR, na.rm = TRUE)
+
+lower_age <- Q1_age - 1.5 * IQR_age
+upper_age <- Q3_age + 1.5 * IQR_age
+
+# Identify potential age outliers
+age_outliers <- nhanes %>%
+  filter(
+    RIDAGEYR < lower_age |
+      RIDAGEYR > upper_age
+  )
+
+# Number of potential age outliers
+nrow(age_outliers)
+
+# Visualize BMI outliers
+ggplot(nhanes, aes(y = BMXBMI)) +
+  geom_boxplot(fill = "steelblue") +
+  labs(
+    title = "BMI outlier detection",
+    y = "BMI (kg/m²)"
+  ) +
+  theme_classic()
+
+# Potential outliers are retained because
+# extreme values are not automatically measurement errors.
+```
+Conclusion: 189 participants have a potential BMI outlier and none have an age outlier. We kept the BMI outliers because extreme values are not automatically measurement errors.
+
+## Explore categorical variables
+We tabulate gender, race/ethnicity, education and alcohol consumption using their raw codes.
+```{r}
+# Gender
+table(nhanes$RIAGENDR, useNA = "ifany")
+
+# Race and ethnicity
+table(nhanes$RIDRETH1, useNA = "ifany")
+
+# Education
+table(nhanes$DMDEDUC2, useNA = "ifany")
+
+# Alcohol consumption
+table(nhanes$ALQ111, useNA = "ifany")
+```
+Conclusion: Education and alcohol contain the special code 9 (don't know/refused: 11 and 5 participants) and many missing values, which required recoding.
+
+## Convert categorical variables
+We convert these variables into labelled factors and set code 9 to missing
+```{r}
+# Create a cleaned copy of the original dataset
+nhanes_clean <- nhanes
+
+# Convert categorical variables into factors
+nhanes_clean <- nhanes_clean %>%
+  mutate(
+    RIAGENDR = factor(
+      RIAGENDR,
+      levels = c(1, 2),
+      labels = c("Male", "Female")
+    ),
+
+    RIDRETH1 = factor(
+      RIDRETH1,
+      levels = c(1, 2, 3, 4, 5),
+      labels = c(
+        "Mexican American",
+        "Other Hispanic",
+        "Non-Hispanic White",
+        "Non-Hispanic Black",
+        "Other Race"
+      )
+    ),
+
+    # Convert special missing code 9 into NA for education
+    DMDEDUC2 = na_if(DMDEDUC2, 9),
+    DMDEDUC2 = factor(DMDEDUC2),
+
+    # Convert special missing code 9 into NA for alcohol consumption
+    ALQ111 = na_if(ALQ111, 9),
+
+    ALQ111 = factor(
+      ALQ111,
+      levels = c(1, 2),
+      labels = c("Yes", "No")
+    )
+  )
+
+# Check the categorical variables after preprocessing
+table(nhanes_clean$RIAGENDR, useNA = "ifany")
+table(nhanes_clean$RIDRETH1, useNA = "ifany")
+table(nhanes_clean$DMDEDUC2, useNA = "ifany")
+table(nhanes_clean$ALQ111, useNA = "ifany")
+
+# Check data types
+str(nhanes_clean %>%
+      select(RIAGENDR, RIDRETH1, DMDEDUC2, ALQ111))
+
+# Check missing values in the categorical variables
+colSums(is.na(nhanes_clean %>%
+                select(RIAGENDR, RIDRETH1, DMDEDUC2, ALQ111)))
+```
+Conclusion: Gender and race/ethnicity are complete, while education (4,150) and alcohol consumption (6,457) have many missing values, mostly because these questions were only asked to adults.
+
+## Calculate mean blood pressure
+We count the valid readings per participant and calculate mean systolic and diastolic pressure when at least two of the three measurements are available.
+```{r}
+# Count the number of available systolic and diastolic measurements
+nhanes_clean <- nhanes_clean %>%
+  mutate(
+    SBP_n = rowSums(
+      !is.na(select(., BPXOSY1, BPXOSY2, BPXOSY3))
+    ),
+
+    DBP_n = rowSums(
+      !is.na(select(., BPXODI1, BPXODI2, BPXODI3))
+    )
+  )
+
+# Calculate mean systolic and diastolic blood pressure
+# Only calculate the mean when at least two measurements are available
+
+nhanes_clean <- nhanes_clean %>%
+  mutate(
+    SBP_mean = ifelse(
+      SBP_n >= 2,
+      rowMeans(
+        select(., BPXOSY1, BPXOSY2, BPXOSY3),
+        na.rm = TRUE
+      ),
+      NA_real_
+    ),
+
+    DBP_mean = ifelse(
+      DBP_n >= 2,
+      rowMeans(
+        select(., BPXODI1, BPXODI2, BPXODI3),
+        na.rm = TRUE
+      ),
+      NA_real_
+    )
+  )
+
+# Check the number of available blood pressure measurements
+table(nhanes_clean$SBP_n)
+table(nhanes_clean$DBP_n)
+
+# Check missing values in the new mean variables
+colSums(is.na(nhanes_clean %>%
+                select(SBP_mean, DBP_mean)))
+
+# Summary statistics of mean blood pressure
+summary(
+  nhanes_clean %>%
+    select(SBP_mean, DBP_mean)
+)
+```
+Conclusion: 7,478 participants have all three readings and 4,427 have no usable mean. The mean blood pressure is 119.1/72.2 mmHg.
+
+## Quality control of mean blood pressure
+We inspect the new mean variables with histograms and boxplots.
+```{r}
+# Histogram of mean systolic blood pressure
+ggplot(nhanes_clean, aes(x = SBP_mean)) +
+  geom_histogram(
+    bins = 30,
+    fill = "steelblue",
+    color = "black"
+  ) +
+  labs(
+    title = "Distribution of mean systolic blood pressure",
+    x = "Mean systolic blood pressure (mmHg)",
+    y = "Frequency"
+  ) +
+  theme_classic()
+
+# Histogram of mean diastolic blood pressure
+ggplot(nhanes_clean, aes(x = DBP_mean)) +
+  geom_histogram(
+    bins = 30,
+    fill = "steelblue",
+    color = "black"
+  ) +
+  labs(
+    title = "Distribution of mean diastolic blood pressure",
+    x = "Mean diastolic blood pressure (mmHg)",
+    y = "Frequency"
+  ) +
+  theme_classic()
+
+# Boxplot of mean systolic blood pressure
+ggplot(nhanes_clean, aes(y = SBP_mean)) +
+  geom_boxplot(fill = "steelblue") +
+  labs(
+    title = "Mean systolic blood pressure",
+    y = "Blood pressure (mmHg)"
+  ) +
+  theme_classic()
+
+# Boxplot of mean diastolic blood pressure
+ggplot(nhanes_clean, aes(y = DBP_mean)) +
+  geom_boxplot(fill = "steelblue") +
+  labs(
+    title = "Mean diastolic blood pressure",
+    y = "Blood pressure (mmHg)"
+  ) +
+  theme_classic()
+```
+Conclusion: The values range from 70 to 232 mmHg (systolic) and 34 to 139 mmHg (diastolic), which are physiologically plausible, so no observations were removed.
+
+## Quality control of survey variables
+We check the strata, primary sampling units (PSUs) and sampling weights for missing and zero values.
+```{r}
+# Select survey design variables
+survey_variables <- nhanes_clean %>%
+  select(
+    SDMVSTRA,
+    SDMVPSU,
+    WTINT2YR,
+    WTMEC2YR
+  )
+
+# Check missing values
+colSums(is.na(survey_variables))
+
+# Check the number of unique strata and PSU
+length(unique(nhanes_clean$SDMVSTRA))
+length(unique(nhanes_clean$SDMVPSU))
+
+# Check combinations of strata and PSU
+table(
+  nhanes_clean$SDMVSTRA,
+  nhanes_clean$SDMVPSU
+)
+
+# Summary statistics of sampling weights
+summary(nhanes_clean$WTINT2YR)
+summary(nhanes_clean$WTMEC2YR)
+
+# Count zero values in sampling weights
+sum(nhanes_clean$WTINT2YR == 0, na.rm = TRUE)
+sum(nhanes_clean$WTMEC2YR == 0, na.rm = TRUE)
+```
+Conclusion: The survey design is complete (15 strata, 2 PSUs, no missing values). 3,073 participants have an examination weight of 0, which probably means they were interviewed but not examined. The examination weight (WTMEC2YR) must therefore be used for BMI and blood pressure analyses.
+
+## Create the final preprocessed datasets
+We save the full cleaned dataset and a dataset restricted to adults (≥ 20 years), in line with the research question.
+```{r}
+# Check whether all important variables are present
+nhanes_clean %>%
+  select(
+    RIDAGEYR,
+    RIAGENDR,
+    RIDRETH1,
+    DMDEDUC2,
+    ALQ111,
+    BMXBMI,
+    BPXOSY1, BPXOSY2, BPXOSY3,
+    BPXODI1, BPXODI2, BPXODI3,
+    SBP_n, DBP_n,
+    SBP_mean, DBP_mean,
+    SDMVSTRA,
+    SDMVPSU,
+    WTINT2YR,
+    WTMEC2YR
+  ) %>%
+  head()
+
+# Check dimensions of the final cleaned dataset
+dim(nhanes_clean)
+
+# Expected output:
+# 11933 rows and 490 columns
+
+# Check the structure
+str(nhanes_clean)
+
+# Save the full preprocessed dataset
+#write_csv(nhanes_clean,"NHANES_preprocessed.csv")
+
+# ------------------------------------------------------------
+# Create the adult dataset
+# ------------------------------------------------------------
+
+# The research question focuses on US adults.
+# Therefore, participants younger than 20 years are excluded.
+# No other filters or variable removals are applied.
+
+nhanes_adults <- nhanes_clean %>%
+  filter(RIDAGEYR >= 20)
+
+# Check the age distribution
+summary(nhanes_adults$RIDAGEYR)
+
+# Check the number of participants
+nrow(nhanes_adults)
+
+# Check the dimensions of the adult dataset
+dim(nhanes_adults)
+
+# Expected output:
+# 7809 rows and 490 columns
+
+# Check missing values in the main research variables
+colSums(is.na(
+  nhanes_adults[, c(
+    "BMXBMI",
+    "SBP_mean",
+    "DBP_mean",
+    "RIDAGEYR",
+    "RIAGENDR"
+  )]
+))
+
+# Save the original adult dataset for further analysis
+#write_csv(nhanes_adults,"NHANES_adults_preprocessed.csv")
+```
+Conclusion: The cleaned dataset has 11,933 participants (with 490 variables) and the adult dataset has 7,809 (with 490 variables). Among adults, BMI is missing for 1,839 participants and blood pressure for 1,952.
+
+## Principal component analysis (PCA)
+Principal component analysis (PCA) is an exploratory, unsupervised method that summarises many correlated variables into a few uncorrelated axes (principal components) that capture as much variation as possible. Here, it serves as a quality-control step to investigate whether adult participants cluster according to biological factors (gender, age) or technical factors (examination period, a possible batch effect), and which variables vary together. We selected continuous laboratory and examination variables with less than 30% missing data, added mean systolic and diastolic blood pressure, and restricted the analysis to complete cases. Near-identical variables (e.g. the same measurement in different units) were removed, right-skewed variables were log-transformed, and all variables were centred and standardised before running the PCA. We then examined the variance explained and the variable loadings, and plotted participants on PC1 and PC2 coloured by gender, age group and examination period.
+```{r}
+# PCA is used to investigate whether participants cluster
+# according to biological characteristics or technical factors.
+# The analysis is performed on a separate temporary dataset.
+
+# Function to calculate skewness
+skewness <- function(x) {
+  x <- x[!is.na(x)]
+  n <- length(x)
+  m <- mean(x)
+
+  g1 <- (sum((x - m)^3) / n) /
+    (sum((x - m)^2) / n)^1.5
+
+  g1 * sqrt(n * (n - 1)) / (n - 2)
+}
+
+# Use the adult dataset for PCA
+pca_data <- nhanes_adults
+
+# Match variables to their components in the codebook
+components <- codebook$component[
+  match(names(pca_data), codebook$variable)
+]
+
+# Calculate missingness and number of unique values
+missing_pct <- colMeans(is.na(pca_data)) * 100
+
+n_unique <- sapply(
+  pca_data,
+  function(x) length(unique(na.omit(x)))
+)
+
+max_missing <- 30
+
+candidate_vars <- names(pca_data)[
+  components %in% c("Laboratory", "Examination") &
+    missing_pct < max_missing &
+    n_unique > 10 &
+    !startsWith(names(pca_data), "BPXO") &
+    !startsWith(names(pca_data), "PHAFST") &
+    !startsWith(names(pca_data), "WT")      # sample weight
+]
+
+candidate_vars
+
+# Add mean systolic and diastolic blood pressure
+pca_vars <- c(candidate_vars, "SBP_mean", "DBP_mean")
+
+# Remove possible duplicate variable names
+pca_vars <- unique(pca_vars)
+
+# Check the number of selected variables
+length(pca_vars)
+
+# Keep participants with complete data for the selected PCA variables.
+# This only affects the temporary PCA dataset.
+pca_complete <- pca_data %>%
+  select(SEQN, all_of(pca_vars)) %>%
+  drop_na()
+
+# Separate the numerical matrix from participant identifiers
+X <- pca_complete %>%
+  select(-SEQN)
+# Delete identical variables
+cm <- abs(cor(X))
+diag(cm) <- 0
+
+drop_vars <- character()
+for (v in colnames(cm)) {
+  if (v %in% drop_vars) next
+  drop_vars <- union(drop_vars, colnames(cm)[cm[v, ] > 0.99])
+}
+
+drop_vars   # control 
+X <- X[, setdiff(colnames(X), drop_vars)]
+# Check dimensions
+dim(X)
+
+# Log-transform right-skewed variables that contain only positive values
+sk <- sapply(X, skewness)
+
+to_log <- names(X)[
+  sk > 1 &
+    sapply(X, function(x) all(x > 0))
+]
+
+length(to_log)
+
+X[to_log] <- lapply(X[to_log], log)
+
+# Perform PCA
+# Variables are centred and standardised because they have
+# different measurement units and ranges.
+pca <- prcomp(X, center = TRUE, scale. = TRUE)
+
+# Calculate the proportion of variance explained
+var_explained <- pca$sdev^2 / sum(pca$sdev^2)
+
+# Variance explained by the first five principal components
+var_explained[1:5]
+
+# Create a table with explained variance
+pca_variance <- data.frame(
+  PC = paste0("PC", seq_along(var_explained)),
+  Variance_explained = var_explained,
+  Cumulative_variance = cumsum(var_explained)
+)
+
+head(pca_variance, 10)
+
+# Identify variables with the largest loadings
+# on the first two principal components
+pc1_loadings <- pca$rotation[, 1]
+pc2_loadings <- pca$rotation[, 2]
+
+head(sort(abs(pc1_loadings), decreasing = TRUE), 10)
+head(sort(abs(pc2_loadings), decreasing = TRUE), 10)
+
+# Prepare participant metadata for interpretation
+meta <- pca_data[
+  match(pca_complete$SEQN, pca_data$SEQN),
+  c("SEQN", "RIAGENDR", "RIDAGEYR", "RIDEXMON")
+]
+
+# Define age groups
+meta$Age_group <- cut(
+  meta$RIDAGEYR,
+  breaks = c(19, 39, 59, Inf),
+  labels = c("20-39", "40-59", "60+")
+)
+
+# Define examination period
+meta$Exam_period <- factor(
+  meta$RIDEXMON,
+  levels = c(1, 2),
+  labels = c("Nov-Apr", "May-Oct")
+)
+
+# Extract PCA scores
+scores <- as.data.frame(pca$x[, 1:2])
+
+scores <- cbind(scores, meta)
+
+# Plot PCA according to biological and technical factors
+
+# PCA coloured by sex
+ggplot(scores, aes(x = PC1, y = PC2, colour = RIAGENDR)) +
+  geom_point(alpha = 0.4, size = 1) +
+  labs(
+    title = "PCA coloured by gender",
+    x = paste0("PC1 (", round(var_explained[1] * 100, 1), "%)"),
+    y = paste0("PC2 (", round(var_explained[2] * 100, 1), "%)")
+  ) +
+  theme_classic()
+
+# PCA coloured by age group
+ggplot(scores, aes(x = PC1, y = PC2, colour = Age_group)) +
+  geom_point(alpha = 0.4, size = 1) +
+  labs(
+    title = "PCA coloured by age group",
+    x = paste0("PC1 (", round(var_explained[1] * 100, 1), "%)"),
+    y = paste0("PC2 (", round(var_explained[2] * 100, 1), "%)")
+  ) +
+  theme_classic()
+
+# PCA coloured by examination period
+ggplot(scores, aes(x = PC1, y = PC2, colour = Exam_period)) +
+  geom_point(alpha = 0.4, size = 1) +
+  labs(
+    title = "PCA coloured by examination period",
+    x = paste0("PC1 (", round(var_explained[1] * 100, 1), "%)"),
+    y = paste0("PC2 (", round(var_explained[2] * 100, 1), "%)")
+  ) +
+  theme_classic()
+dim(X)
+```
+PCA conclusion: A principal component analysis of 4,128 adults (109 laboratory, examination and blood pressure variables after quality control) showed that variance was spread across many components rather than dominated by one axis: PC1 and PC2 explained 8.5% and 7.2% of the variance, respectively, and the first ten components together explained 46%. BMI and waist circumference loaded together on PC2 with inflammatory markers (hs-CRP, white blood cell count), triglycerides and glycemic markers (HbA1c, glucose), and in the opposite direction to HDL cholesterol, reflecting a coherent adiposity-related metabolic profile. Total cholesterol did not contribute to this pattern. This was consistent with the pairwise correlations of BMI with hs-CRP (r = 0.50), HDL (r = −0.31), triglycerides (r = 0.26), HbA1c (r = 0.22) and glucose (r = 0.18). Participants separated partially along PC1 by gender and age: women and older adults (60+) shifted towards negative PC1 values, and men and younger adults (20–39) towards positive values, with considerable overlap and the 40–59 group in between. This indicates that gender- and age-related biology is a major source of variation in the data, which supports adjusting for both in subsequent models. In contrast, participants examined in November–April and May–October were fully intermixed, so no technical batch effect related to examination period was apparent. The PCA is descriptive, and these patterns show co-variation rather than causal relationships.
+
+# Multivariable hypothesis test
+
+```{r p2-setup, include=FALSE}
+library(survey)
+# car is not attached (it masks dplyr::recode); car::vif() is called explicitly
+```
+
+## Research question and hypotheses
+**Research question:** Is body mass index (BMI) associated with systolic (SBP) and diastolic (DBP) blood pressure in US adults, independent of age and gender, and is this association modified by age or gender?
+
+Survey-weighted linear regression models are fitted separately for SBP and DBP:
+
+* **Main-effects model:** $BP = \beta_0 + \beta_1\,BMI + \beta_2\,Age + \beta_3\,Gender + \varepsilon$
+* **Interaction model:** $BP = \beta_0 + \beta_1\,BMI + \beta_2\,Age + \beta_3\,Gender + \beta_4\,(BMI \times Age) + \beta_5\,(BMI \times Gender) + \varepsilon$
+
+**Primary hypothesis: BMI and blood pressure** (tested separately for SBP and DBP in the main-effects model, adjusted for age and gender)
+
+* $H_0$: $\beta_1 = 0$. After adjustment for age and gender, there is no linear association between BMI and blood pressure in US adults.
+* $H_1$: $\beta_1 \neq 0$. After adjustment for age and gender, there is a linear association between BMI and blood pressure (a positive association is expected).
+
+**Secondary hypothesis: age** (interaction model)
+
+* $H_0$: $\beta_4 = 0$. Age does not modify the association between BMI and blood pressure.
+* $H_1$: $\beta_4 \neq 0$. The association between BMI and blood pressure differs according to age.
+
+**Secondary hypothesis: gender** (interaction model)
+
+* $H_0$: $\beta_5 = 0$. Gender does not modify the association between BMI and blood pressure.
+* $H_1$: $\beta_5 \neq 0$. The association between BMI and blood pressure differs between males and females.
+
+Notes on the testing procedure:
+
+* Each hypothesis is formulated and tested separately for SBP and DBP, which gives six tests.
+* All tests are two-sided with $\alpha = 0.05$, using design-based Wald tests (t-tests with design degrees of freedom). A positive association is expected for the primary hypothesis, but a two-sided test also detects an association in the opposite direction.
+* As an additional test, the two interaction terms are tested jointly ($H_0$: $\beta_4 = \beta_5 = 0$).
+* Age and gender main effects are adjustment variables, not hypotheses of interest.
+* In the interaction model, $\beta_1$ is the BMI slope for a **female aged 50 years**, because age is centered at 50.
+* The p-values in this part are **not** corrected for multiple testing. That is addressed in the multiple testing study.
+
+## Data preparation
+The adult dataset created in the data exploration part is copied to `nhanes_model`, so that the original object is not changed. In this copy, gender is releveled so that females are the reference group (in the preprocessed data, males were the first level). Age is centered at 50 years and BMI at its mean among examined adults. Centering makes the coefficients easier to interpret and reduces non-essential multicollinearity in the interaction models.
+```{r p2-load-data}
+# Work on a copy of the adult dataset from the data exploration part, so that
+# the shared object nhanes_adults is not changed (gender is releveled below)
+nhanes_model <- nhanes_adults %>%
+  mutate(
+    RIAGENDR = factor(RIAGENDR, levels = c("Female", "Male")),
+    Age_c    = RIDAGEYR - 50
+  )
+
+# Adults who completed the MEC examination (RIDSTATR == 2).
+# BMI and blood pressure were measured there, and only these adults have
+# a positive examination weight (WTMEC2YR), which is kept as a safety check.
+nhanes_mec <- nhanes_model %>%
+  filter(RIDSTATR == 2, WTMEC2YR > 0)
+
+# Reference value for centering BMI
+bmi_ref <- round(mean(nhanes_mec$BMXBMI, na.rm = TRUE), 1)
+
+nhanes_mec <- nhanes_mec %>%
+  mutate(BMI_c = BMXBMI - bmi_ref)
+
+dim(nhanes_model)
+bmi_ref
+```
+
+## Missing values and available sample size
+```{r p2-missing-values}
+research_variables <- c(
+  "BMXBMI", "SBP_mean", "DBP_mean", "RIDAGEYR", "RIAGENDR",
+  "RIDSTATR", "SDMVSTRA", "SDMVPSU", "WTMEC2YR"
+)
+
+# All research variables should be present
+stopifnot(all(research_variables %in% names(nhanes_model)))
+
+nhanes_model %>%
+  summarise(across(all_of(research_variables), ~ sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Missing") %>%
+  mutate(Percent = round(100 * Missing / nrow(nhanes_model), 1)) %>%
+  arrange(desc(Missing))
+```
+The highest proportion of missing values was observed for systolic and diastolic blood pressure (1952; 25.0%), followed by BMI (1839; 23.5%). Age, gender and the survey design variables had no missing values.
+
+```{r p2-sample-size}
+basic_vars <- c("BMXBMI", "RIDAGEYR", "RIAGENDR")
+
+# Number of examined adults with complete data for an outcome and covariates
+n_complete <- function(outcome, covariates) {
+  sum(complete.cases(nhanes_mec[, c(outcome, covariates)]))
+}
+
+sample_flow <- tibble(
+  Step = c("Adults in dataset",
+           "Examined in the MEC (RIDSTATR == 2)",
+           "Complete data for the SBP models",
+           "Complete data for the DBP models"),
+  N = c(nrow(nhanes_model),
+        nrow(nhanes_mec),
+        n_complete("SBP_mean", basic_vars),
+        n_complete("DBP_mean", basic_vars))
+) %>%
+  mutate(Percent_of_adults = round(100 * N / nrow(nhanes_model), 1))
+
+sample_flow
+```
+The models (BMI, age, gender) included 5,800 participants (74.3% of the adult sample). Both blood pressure outcomes had identical sample sizes because SBP and DBP are missing for the same participants. The models are therefore **complete-case analyses**.
+
+## NHANES survey design
+```{r p2-survey-checks}
+# Interview status versus examination weights
+nhanes_model %>%
+  group_by(RIDSTATR) %>%
+  summarise(
+    Participants     = n(),
+    Zero_weights     = sum(WTMEC2YR == 0),
+    Positive_weights = sum(WTMEC2YR > 0),
+    .groups = "drop"
+  )
+
+# Distribution of the MEC weights among examined adults
+summary(nhanes_mec$WTMEC2YR)
+
+# Strata and primary sampling units (PSUs)
+psu_per_stratum <- nhanes_mec %>%
+  distinct(SDMVSTRA, SDMVPSU) %>%
+  count(SDMVSTRA, name = "PSUs")
+
+tibble(
+  Strata               = nrow(psu_per_stratum),
+  PSUs                 = sum(psu_per_stratum$PSUs),
+  Two_PSUs_per_stratum = all(psu_per_stratum$PSUs == 2)
+)
+```
+The survey design consists of 15 strata with two PSUs each (30 PSUs). All 1,745 adults with `RIDSTATR = 1` (interview only) have a zero MEC weight, and all 6,064 adults with `RIDSTATR = 2` (interview and examination) have a positive weight. Filtering on `RIDSTATR == 2` and on `WTMEC2YR > 0` therefore selects the same participants, and only examined adults are used.
+
+The design object is defined **once** for all examined adults. For each model, a subpopulation of complete cases is selected from this design with `subset()`. This is the recommended approach for domain estimation, because it keeps the full design information for the variance estimation.
+
+```{r p2-survey-design}
+nhanes_design <- svydesign(
+  id      = ~SDMVPSU,
+  strata  = ~SDMVSTRA,
+  weights = ~WTMEC2YR,
+  data    = nhanes_mec,
+  nest    = TRUE
+)
+
+nhanes_design
+degf(nhanes_design)   # design degrees of freedom (PSUs - strata)
+
+# Select the subpopulation with complete data for the given variables
+make_design <- function(variables) {
+  keep_rows <- complete.cases(nhanes_mec[, variables])
+  subset(nhanes_design, keep_rows)
+}
+```
+
+## Descriptive statistics
+```{r p2-descriptives}
+# Analytic sample of the models
+nhanes_basic <- nhanes_mec %>%
+  filter(complete.cases(BMXBMI, SBP_mean, DBP_mean, RIDAGEYR, RIAGENDR))
+
+n_basic <- nrow(nhanes_basic)
+
+# Unweighted descriptive statistics of the sample
+nhanes_basic %>%
+  select(BMXBMI, SBP_mean, DBP_mean, RIDAGEYR) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Value") %>%
+  group_by(Variable) %>%
+  summarise(
+    N      = n(),
+    Mean   = mean(Value),
+    SD     = sd(Value),
+    Median = median(Value),
+    Min    = min(Value),
+    Max    = max(Value),
+    .groups = "drop"
+  ) %>%
+  mutate(across(where(is.numeric), ~ round(., 2)))
+```
+
+```{r p2-weighted-descriptives}
+# Survey-weighted means (estimates for the US adult population)
+basic_design <- make_design(c("SBP_mean", "DBP_mean", basic_vars))
+
+svymean(~ BMXBMI + SBP_mean + DBP_mean + RIDAGEYR, basic_design) %>%
+  as.data.frame() %>%
+  rownames_to_column("Variable") %>%
+  mutate(across(where(is.numeric), ~ round(., 2)))
+```
+The unweighted descriptive analysis included 5,800 participants. The mean BMI was 29.73 (SD = 7.15), mean systolic blood pressure was 122.86 mmHg (SD = 17.96), and mean diastolic blood pressure was 74.77 mmHg (SD = 10.96). The mean age was 53.84 years (SD = 17.09). Differences between means and medians suggest potential skewness in some variables. The weighted means describe the US adult population, whereas the unweighted statistics describe the sample.
+
+## Distributions
+```{r p2-distributions}
+nhanes_long <- nhanes_basic %>%
+  select(BMXBMI, SBP_mean, DBP_mean, RIDAGEYR) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Value")
+
+ggplot(nhanes_long, aes(x = Value)) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "black") +
+  facet_wrap(~ Variable, scales = "free") +
+  labs(title = "Distribution of BMI, blood pressure and age",
+       x = "Value", y = "Frequency")
+
+ggplot(nhanes_long, aes(x = Variable, y = Value)) +
+  geom_boxplot(fill = "lightblue", outlier.color = "red") +
+  facet_wrap(~ Variable, scales = "free") +
+  labs(title = "Boxplots of BMI, blood pressure and age",
+       x = "Variable", y = "Value")
+```
+The histograms showed that BMI and systolic blood pressure were right-skewed, while diastolic blood pressure was approximately bell-shaped. Age showed a non-normal distribution, with a noticeable peak at 80 years, likely reflecting NHANES age top-coding. Boxplots identified potential outliers in BMI and both blood pressure measurements, but not in age. For BMI and SBP these were almost exclusively high values, in line with their right-skewed distributions, whereas DBP had outliers at both ends. These observations were retained, because extreme values are not necessarily invalid.
+
+## Unadjusted relationship between BMI and blood pressure
+```{r p2-scatterplots}
+nhanes_basic %>%
+  pivot_longer(c(SBP_mean, DBP_mean), names_to = "Outcome", values_to = "BP") %>%
+  mutate(Outcome = dplyr::recode(Outcome,
+                                 SBP_mean = "Systolic blood pressure",
+                                 DBP_mean = "Diastolic blood pressure")) %>%
+  ggplot(aes(x = BMXBMI, y = BP)) +
+  geom_point(alpha = 0.25) +
+  # The regression line uses the MEC weights
+  geom_smooth(aes(weight = WTMEC2YR), method = "lm", se = TRUE, color = "red") +
+  facet_wrap(~ Outcome, scales = "free_y") +
+  labs(title = "Unadjusted relationship between BMI and blood pressure",
+       x = "BMI (kg/m²)", y = "Blood pressure (mmHg)")
+```
+The scatterplots suggest a very weak linear association between BMI and systolic blood pressure, whereas a clearer positive association appears between BMI and diastolic blood pressure. Substantial variability is observed in both outcomes. These relationships are unadjusted and require multivariable regression.
+
+## Main-effects models (primary hypothesis)
+```{r p2-main-models}
+sbp_design <- make_design(c("SBP_mean", basic_vars))
+dbp_design <- make_design(c("DBP_mean", basic_vars))
+
+model_sbp <- svyglm(SBP_mean ~ BMI_c + Age_c + RIAGENDR, design = sbp_design)
+model_dbp <- svyglm(DBP_mean ~ BMI_c + Age_c + RIAGENDR, design = dbp_design)
+
+# Coefficient table with 95% confidence intervals and p-values
+coef_table <- function(model) {
+  ci <- confint(model)
+  tibble(
+    Term     = names(coef(model)),
+    Estimate = unname(coef(model)),
+    Lower_95 = unname(ci[, 1]),
+    Upper_95 = unname(ci[, 2]),
+    p_value  = unname(summary(model)$coefficients[, 4])
+  ) %>%
+    mutate(across(c(Estimate, Lower_95, Upper_95), ~ round(., 4)),
+           p_value = signif(p_value, 3))
+}
+
+coef_table(model_sbp)
+coef_table(model_dbp)
+```
+**Conclusion for SBP.** A survey-weighted linear regression (two-tailed Wald t-test, significance level α of 0.05; n = 5,800) of systolic blood pressure on BMI, adjusted for age and gender, gave a BMI coefficient (mmHg per kg/m²) of β = 0.135 (95% CI 0.058 to 0.213), p = 0.00252. Based on our data, the null hypothesis of no association is **rejected**. Remark that the effect size is small: a BMI that is 10 kg/m² higher corresponds to only about 1.4 mmHg higher systolic blood pressure. Age (per year: β = 0.402 (95% CI 0.368 to 0.436), p < 0.001) and male gender (compared with female: β = 5.759 (95% CI 4.665 to 6.853), p < 0.001) were also associated with SBP.
+
+**Conclusion for DBP.** The same regression for diastolic blood pressure (n = 5,800) gave a BMI coefficient (mmHg per kg/m²) of β = 0.385 (95% CI 0.314 to 0.455), p < 0.001. The null hypothesis of no association is **rejected**. In absolute terms the association is steeper than for SBP: a BMI that is 10 kg/m² higher corresponds to about 3.8 mmHg higher diastolic blood pressure. Age (per year: β = 0.022 (95% CI 0.010 to 0.034), p = 0.00217) and male gender (compared with female: β = 2.415 (95% CI 1.537 to 3.293), p < 0.001) were also associated with DBP.
+
+## Centering and multicollinearity
+Interaction terms are strongly correlated with their main effects when the variables are not centered. This inflates the variance inflation factor (VIF) without being a real problem. The check below compares the raw and centered versions of the same interaction model. The VIF depends only on the predictors, so it is identical for SBP and DBP in the same sample, and it is calculated with unweighted `lm` as an approximation.
+```{r p2-vif}
+vif_raw <- car::vif(lm(
+  SBP_mean ~ BMXBMI * RIDAGEYR + BMXBMI * RIAGENDR,
+  data = nhanes_basic
+))
+
+vif_centered <- car::vif(lm(
+  SBP_mean ~ BMI_c * Age_c + BMI_c * RIAGENDR,
+  data = nhanes_basic
+))
+
+tibble(
+  Term         = c("BMI", "Age", "Gender", "BMI x Age", "BMI x Gender"),
+  VIF_raw      = round(as.numeric(vif_raw), 2),
+  VIF_centered = round(as.numeric(vif_centered), 2)
+)
+```
+Without centering, all terms had high VIF values (between 11 and 28). After centering BMI around its mean and age around 50 years, the VIF values were between 1.0 and 1.6, indicating no problematic multicollinearity.
+
+## Interaction models (secondary hypotheses)
+```{r p2-interaction-models}
+model_sbp_int <- svyglm(
+  SBP_mean ~ BMI_c * Age_c + BMI_c * RIAGENDR,
+  design = sbp_design
+)
+
+model_dbp_int <- svyglm(
+  DBP_mean ~ BMI_c * Age_c + BMI_c * RIAGENDR,
+  design = dbp_design
+)
+
+coef_table(model_sbp_int)
+coef_table(model_dbp_int)
+```
+
+```{r p2-wald-tests-sbp}
+# SBP: BMI x age, BMI x gender and the joint test of both interactions
+regTermTest(model_sbp_int, ~ BMI_c:Age_c)
+regTermTest(model_sbp_int, ~ BMI_c:RIAGENDR)
+regTermTest(model_sbp_int, ~ BMI_c:Age_c + BMI_c:RIAGENDR)
+```
+
+```{r p2-wald-tests-dbp}
+# DBP: BMI x age, BMI x gender and the joint test of both interactions
+regTermTest(model_dbp_int, ~ BMI_c:Age_c)
+regTermTest(model_dbp_int, ~ BMI_c:RIAGENDR)
+regTermTest(model_dbp_int, ~ BMI_c:Age_c + BMI_c:RIAGENDR)
+```
+The Wald F-tests of the individual interaction terms (1 and 10 degrees of freedom) are equivalent to the tests of the corresponding coefficients (F = t²) and give the same p-values. The joint Wald test of both interaction terms was significant for both outcomes (SBP: F(2, 10) = 7.76, p = 0.0092; DBP: F(2, 10) = 16.44, p = 0.00069), so the null hypothesis that neither age nor gender modifies the association between BMI and blood pressure is rejected. For SBP, this joint result mainly reflects the BMI × age interaction, because the BMI × gender interaction was not significant on its own (F(1, 10) = 0.64, p = 0.44). For DBP, both interactions contribute (age: F(1, 10) = 31.97, p = 0.00021; gender: F(1, 10) = 8.41, p = 0.016). The joint test is an additional test and is not part of the six primary tests.
+
+**Secondary hypothesis: age.** For SBP, the BMI × age interaction was β = -0.0062 (95% CI -0.0099 to -0.0026), p = 0.00347 (n = 5,800), so the null hypothesis that age does not modify the association is **rejected**. For DBP, the interaction was β = -0.0097 (95% CI -0.0135 to -0.0059), p < 0.001, so the null hypothesis is **rejected**. A negative interaction means that the positive association between BMI and blood pressure becomes weaker with increasing age.
+
+**Secondary hypothesis: gender.** For SBP, the BMI × gender interaction was β = 0.0447 (95% CI -0.0797 to 0.1691), p = 0.442, so the null hypothesis that gender does not modify the association is **not rejected**. For DBP, the interaction was β = 0.0978 (95% CI 0.0226 to 0.1729), p = 0.0158, so the null hypothesis is **rejected**. A positive interaction means that the association between BMI and blood pressure is stronger in males than in females.
+
+## Size of the BMI association at different ages (simple slopes)
+The BMI coefficient in an interaction model only applies to one reference group (here: females aged 50). The table below gives the BMI slope (mmHg per kg/m²) with 95% confidence interval for each combination of age and gender, so the interaction can be interpreted directly.
+```{r p2-simple-slopes}
+simple_slope <- function(model, age, gender) {
+  b <- coef(model)
+  V <- vcov(model)
+
+  # BMI slope = b_BMI + b_BMIxAge * (age - 50) + b_BMIxMale * (gender == Male)
+  w <- setNames(numeric(length(b)), names(b))
+  w["BMI_c"]              <- 1
+  w["BMI_c:Age_c"]        <- age - 50
+  w["BMI_c:RIAGENDRMale"] <- as.numeric(gender == "Male")
+
+  est   <- sum(w * b)
+  se    <- sqrt(drop(t(w) %*% V %*% w))
+  tcrit <- qt(0.975, df = df.residual(model))
+
+  tibble(Age = age, Gender = gender, Slope = est, SE = se,
+         Lower_95 = est - tcrit * se, Upper_95 = est + tcrit * se)
+}
+
+slopes_grid <- expand_grid(Age = c(30, 50, 70), Gender = c("Female", "Male"))
+
+bind_rows(
+  bind_rows(pmap(slopes_grid, function(Age, Gender) simple_slope(model_sbp_int, Age, Gender))) %>%
+    mutate(Outcome = "SBP"),
+  bind_rows(pmap(slopes_grid, function(Age, Gender) simple_slope(model_dbp_int, Age, Gender))) %>%
+    mutate(Outcome = "DBP")
+) %>%
+  select(Outcome, Age, Gender, Slope, SE, Lower_95, Upper_95) %>%
+  mutate(across(c(Slope, SE, Lower_95, Upper_95), ~ round(., 3)))
+```
+For **SBP**, the BMI slope is positive at 30 years (0.22 mmHg per kg/m² in females and 0.27 in males) and smaller at 50 years (0.10 and 0.14). At 70 years the slopes are close to zero (−0.03 and 0.02) and their 95% confidence intervals include zero, so there is no evidence of an association between BMI and SBP at that age.
+
+For **DBP**, all slopes are positive and their confidence intervals exclude zero, but they decrease with age (females: 0.51, 0.31 and 0.12; males: 0.60, 0.41 and 0.22 mmHg per kg/m² at 30, 50 and 70 years). The slope in males is about 0.1 mmHg per kg/m² higher than in females at every age. In more intuitive terms: at 30 years, a BMI that is 10 units higher corresponds to a 5 (females) to 6 (males) mmHg higher DBP, but at 70 years only to about 1 to 2 mmHg.
+
+## Predicted blood pressure across BMI
+```{r p2-predictions}
+plot_predictions <- function(model, outcome_label) {
+  grid <- expand.grid(
+    BMXBMI   = seq(18, 50, by = 1),
+    Age      = c(30, 50, 70),
+    RIAGENDR = factor(c("Female", "Male"), levels = c("Female", "Male"))
+  )
+  grid$BMI_c <- grid$BMXBMI - bmi_ref
+  grid$Age_c <- grid$Age - 50
+  grid$Predicted <- as.numeric(predict(model, newdata = grid, type = "response"))
+
+  ggplot(grid, aes(x = BMXBMI, y = Predicted, color = RIAGENDR)) +
+    geom_line(linewidth = 1) +
+    facet_wrap(~ paste(Age, "years")) +
+    labs(
+      title    = paste("Predicted", outcome_label, "blood pressure across BMI values"),
+      subtitle = "Survey-weighted interaction model",
+      x = "BMI (kg/m²)",
+      y = paste("Predicted", outcome_label, "blood pressure (mmHg)"),
+      color = "Gender"
+    )
+}
+
+plot_predictions(model_sbp_int, "systolic")
+plot_predictions(model_dbp_int, "diastolic")
+```
+The figures show predicted values derived from the regression models, not measured values, for BMI between 18 and 50 kg/m² and for ages 30, 50 and 70 years.
+
+For **SBP**, the predicted values increase with BMI at 30 years (by about 7 mmHg between BMI 18 and 50 in females and about 8–9 mmHg in males), less steeply at 50 years, and are practically flat at 70 years. This is consistent with the negative BMI × age interaction, and with the simple slopes at 70 years, whose confidence intervals include zero. The lines of males and females are almost parallel at every age, with males about 5–6 mmHg higher, in line with the non-significant BMI × gender interaction.
+
+For **DBP**, the predicted values increase with BMI at all three ages, but less steeply at older ages: between BMI 18 and 50 the predicted DBP rises by about 16 (females) and 19 mmHg (males) at 30 years, but only by about 4 and 7 mmHg at 70 years. The lines of males are steeper than those of females at every age, consistent with the positive BMI × gender interaction (a difference in slope of about 0.1 mmHg per BMI unit).
+
+## Model diagnostics
+The assumptions of linear regression are checked for the interaction models with three plots: residuals versus fitted values (linearity and homoscedasticity), a normal Q-Q plot of the residuals (normality of the residuals) and a scale-location plot (a second check of homoscedasticity). Response residuals (observed minus fitted) are used, so the plots are not rescaled by the sampling weights.
+```{r p2-diagnostics}
+diagnostic_plots <- function(m_sbp, m_dbp, labels = c("SBP", "DBP")) {
+  d <- bind_rows(
+    tibble(Outcome  = labels[1],
+           Fitted   = as.numeric(fitted(m_sbp)),
+           Residual = as.numeric(residuals(m_sbp, type = "response"))),
+    tibble(Outcome  = labels[2],
+           Fitted   = as.numeric(fitted(m_dbp)),
+           Residual = as.numeric(residuals(m_dbp, type = "response")))
+  ) %>%
+    group_by(Outcome) %>%
+    mutate(Std_residual = Residual / sd(Residual)) %>%
+    ungroup()
+
+  list(
+    # 1. Residuals versus fitted values
+    resid = ggplot(d, aes(x = Fitted, y = Residual)) +
+      geom_point(alpha = 0.3) +
+      geom_hline(yintercept = 0, linetype = "dashed") +
+      geom_smooth(method = "loess", se = FALSE) +
+      facet_wrap(~ Outcome, scales = "free") +
+      labs(title = "Residuals versus fitted values",
+           x = "Fitted values", y = "Residuals"),
+
+    # 2. Normal Q-Q plot
+    qq = ggplot(d, aes(sample = Residual)) +
+      stat_qq(alpha = 0.4) +
+      stat_qq_line() +
+      facet_wrap(~ Outcome, scales = "free") +
+      labs(title = "Normal Q-Q plots of the residuals",
+           x = "Theoretical quantiles", y = "Sample quantiles"),
+
+    # 3. Scale-location plot
+    scale = ggplot(d, aes(x = Fitted, y = sqrt(abs(Std_residual)))) +
+      geom_point(alpha = 0.3) +
+      geom_smooth(method = "loess", se = FALSE, color = "red") +
+      facet_wrap(~ Outcome, scales = "free_x") +
+      labs(title = "Scale-location plot",
+           x = "Fitted values", y = "sqrt(|standardised residuals|)")
+  )
+}
+
+plots_raw <- diagnostic_plots(model_sbp_int, model_dbp_int)
+plots_raw$resid
+plots_raw$qq
+plots_raw$scale
+```
+How to read the plots:
+* **Residuals versus fitted:** points scattered randomly around zero indicate linearity and constant variance. A curve suggests non-linearity, and a funnel shape suggests heteroscedasticity.
+* **Q-Q plot:** points close to the line indicate normally distributed residuals. Heavy tails indicate non-normality, but mild deviations are acceptable in large samples (central limit theorem).
+* **Scale-location:** a horizontal smoother indicates constant variance. An upward slope means that the variance increases with the fitted values. A log-transformation of the outcome is then a common remedy.
+
+**Interpretation for SBP.** The smoother in the residuals-versus-fitted plot stays close to zero over most of the fitted range (except at the far right), so there is no clear sign of non-linearity. However, the spread of the residuals increases with the fitted values (a funnel shape: narrow around 105 mmHg and much wider above 120 mmHg), and large positive residuals (up to about +85 mmHg) are more extreme than large negative residuals (down to about −60 mmHg). The Q-Q plot follows the line in the middle, but the upper tail lies clearly above the line, indicating right-skewed residuals, which is consistent with the right-skewed SBP distribution. The scale-location plot confirms the heteroscedasticity: the smoother rises from about 0.55 to 0.95, so the variance increases with the fitted values. The dense vertical band at the far right of the SBP plots (fitted values of about 137 mmHg) most likely consists of the oldest males (age 80, which is top-coded): their BMI slope is close to zero, so their fitted values hardly vary with BMI.
+
+**Interpretation for DBP.** The residuals-versus-fitted smoother stays close to zero up to a fitted value of about 80 mmHg. Beyond about 85 mmHg it drifts below zero, which means that the model slightly over-predicts DBP in that range, but very few participants have such fitted values. The spread of the residuals is approximately constant, with a few large positive residuals (up to about +63 mmHg). The Q-Q plot follows the line for most of the range, with a milder deviation in the upper tail than for SBP. The scale-location smoother is roughly horizontal (about 0.7 to 0.8), with a slight rise only in the sparse region at the highest fitted values, so the variance is approximately constant.
+
+**Overall.** For SBP, the assumptions of constant variance and normally distributed residuals are clearly violated, so a log-transformation of the outcome, as recommended for heteroscedasticity, is justified. For DBP the deviations are mild. With 5,800 participants, the central limit theorem and the design-based (robust) standard errors of `svyglm`, the tests are expected to be reasonably robust to these deviations, but this is verified in the next section.
+
+## Sensitivity analysis: log-transformed outcomes
+The diagnostics show right-skewed residuals for both outcomes and a variance that increases with the fitted values for SBP. The interaction and main-effects models are therefore refitted with the natural logarithm of SBP and DBP as outcome. On this scale, the coefficients are multiplicative: for a BMI coefficient $\beta$, one unit higher BMI corresponds to a relative change of $100 \times (e^{\beta} - 1)\%$ in blood pressure. The hypotheses are unchanged, but they now concern relative effects (for example, $H_0$: $\beta_4 = 0$ means that the relative effect of BMI does not depend on age).
+```{r p2-log-models}
+model_sbp_log     <- svyglm(log(SBP_mean) ~ BMI_c + Age_c + RIAGENDR, design = sbp_design)
+model_dbp_log     <- svyglm(log(DBP_mean) ~ BMI_c + Age_c + RIAGENDR, design = dbp_design)
+
+model_sbp_int_log <- svyglm(log(SBP_mean) ~ BMI_c * Age_c + BMI_c * RIAGENDR, design = sbp_design)
+model_dbp_int_log <- svyglm(log(DBP_mean) ~ BMI_c * Age_c + BMI_c * RIAGENDR, design = dbp_design)
+
+# Relative change in blood pressure per one-unit higher BMI (main-effects models)
+pct_effect <- function(model, label) {
+  ci <- confint(model)["BMI_c", ]
+  tibble(
+    Outcome = label,
+    Pct_change_per_BMI_unit = 100 * (exp(unname(coef(model)["BMI_c"])) - 1),
+    Lower_95 = 100 * (exp(unname(ci[1])) - 1),
+    Upper_95 = 100 * (exp(unname(ci[2])) - 1)
+  )
+}
+
+bind_rows(
+  pct_effect(model_sbp_log, "log(SBP)"),
+  pct_effect(model_dbp_log, "log(DBP)")
+) %>%
+  mutate(across(where(is.numeric), ~ round(., 3)))
+```
+In the log-transformed models, one unit higher BMI corresponded to a 0.12% higher SBP (95% CI 0.06 to 0.18) and a 0.52% higher DBP (95% CI 0.43 to 0.61).
+
+```{r p2-log-diagnostics}
+plots_log <- diagnostic_plots(model_sbp_int_log, model_dbp_int_log,
+                              labels = c("log(SBP)", "log(DBP)"))
+plots_log$resid
+plots_log$qq
+plots_log$scale
+```
+**Interpretation after the log-transformation.** For log(SBP), the residuals are much more symmetric than on the original scale: the largest positive and negative residuals now have a similar size (about +0.5 and −0.6 on the log scale, compared with +85 and −60 mmHg before), and the smoother in the residuals-versus-fitted plot is flat over the whole fitted range, apart from a small dip at the far right. In the Q-Q plot the strong right skew has disappeared, but both tails are now somewhat heavier than normal, slightly more so in the lower tail. The scale-location smoother still rises (from about 0.6 to 0.9, compared with about 0.55 to 0.95 before), so the transformation reduced the heteroscedasticity only slightly and did not remove it.
+
+For log(DBP), the diagnostics are very similar to those on the original scale. The scale-location smoother is again roughly horizontal (about 0.75 to 0.8) and only rises in the sparse region with the highest fitted values, and the smoother in the residuals-versus-fitted plot again drifts below zero for fitted values above about 4.4 (also a sparse region). The deviation in the Q-Q plot has moved from the upper to the lower tail. The log-transformation therefore brought no clear improvement for DBP, which is in line with the mild deviations seen before the transformation.
+
+```{r p2-log-comparison}
+get_p <- function(model, term) unname(summary(model)$coefficients[term, 4])
+
+log_comparison <- tibble(
+  Outcome    = rep(c("SBP", "DBP"), each = 3),
+  Hypothesis = rep(c("Primary: BMI (main effect)",
+                     "Secondary: BMI x age",
+                     "Secondary: BMI x gender"), times = 2),
+  p_raw = c(get_p(model_sbp, "BMI_c"),
+            get_p(model_sbp_int, "BMI_c:Age_c"),
+            get_p(model_sbp_int, "BMI_c:RIAGENDRMale"),
+            get_p(model_dbp, "BMI_c"),
+            get_p(model_dbp_int, "BMI_c:Age_c"),
+            get_p(model_dbp_int, "BMI_c:RIAGENDRMale")),
+  p_log = c(get_p(model_sbp_log, "BMI_c"),
+            get_p(model_sbp_int_log, "BMI_c:Age_c"),
+            get_p(model_sbp_int_log, "BMI_c:RIAGENDRMale"),
+            get_p(model_dbp_log, "BMI_c"),
+            get_p(model_dbp_int_log, "BMI_c:Age_c"),
+            get_p(model_dbp_int_log, "BMI_c:RIAGENDRMale"))
+) %>%
+  mutate(
+    Decision_raw  = if_else(p_raw < 0.05, "Reject H0", "Do not reject H0"),
+    Decision_log  = if_else(p_log < 0.05, "Reject H0", "Do not reject H0"),
+    Same_decision = Decision_raw == Decision_log,
+    p_raw = formatC(p_raw, digits = 3, format = "g"),
+    p_log = formatC(p_log, digits = 3, format = "g")
+  )
+
+knitr::kable(log_comparison,
+             caption = "Hypothesis tests on the original scale and on the log scale")
+```
+The diagnostic plots indicated right-skewed residuals for both outcomes and increasing residual variance with fitted values for SBP. To assess whether the main findings were sensitive to the outcome scale, the main-effects and interaction models were refitted using the natural logarithm of SBP and DBP as outcomes.
+
+The decisions for all six hypotheses were the same on the original and log-transformed scales when using a significance level of 0.05. However, some p-values changed. The BMI main effect for SBP became slightly stronger (p = 0.0025 on the original scale and p = 0.0012 on the log scale), whereas the BMI × age interaction for SBP became weaker (p = 0.0035 and p = 0.011, respectively), although it remained statistically significant at the 0.05 level. The BMI × gender interaction remained non-significant for SBP (p = 0.44 and p = 0.42) and significant for DBP (p = 0.016 and p = 0.017).
+
+The diagnostic plots showed that the log transformation improved the symmetry of the SBP residuals and reduced the right-skewness. However, the increasing residual variance for SBP was still present, although slightly reduced. For DBP, the transformation did not result in a clear overall improvement in the diagnostic plots.
+
+Overall, the sensitivity analysis suggests that the main conclusions at the 0.05 significance level are relatively consistent across the original and log-transformed outcome scales. Nevertheless, the transformation did not completely resolve all deviations from the regression assumptions. Therefore, the results should still be interpreted with these limitations in mind.
+
+## Results of the six hypothesis tests using unadjusted p-values (α = 0.05)
+```{r p2-hypothesis-table}
+hypothesis_rows <- function(outcome, m_main, m_int) {
+  bind_rows(
+    coef_table(m_main) %>% filter(Term == "BMI_c") %>%
+      mutate(Hypothesis = "Primary: BMI (main effect)"),
+    coef_table(m_int) %>% filter(Term == "BMI_c:Age_c") %>%
+      mutate(Hypothesis = "Secondary: BMI x age"),
+    coef_table(m_int) %>% filter(Term == "BMI_c:RIAGENDRMale") %>%
+      mutate(Hypothesis = "Secondary: BMI x gender")
+  ) %>%
+    mutate(Outcome = outcome)
+}
+
+hypothesis_table <- bind_rows(
+  hypothesis_rows("SBP", model_sbp, model_sbp_int),
+  hypothesis_rows("DBP", model_dbp, model_dbp_int)
+) %>%
+  mutate(Decision = if_else(p_value < 0.05, "Reject H0", "Do not reject H0")) %>%
+  select(Outcome, Hypothesis, Estimate, Lower_95, Upper_95, p_value, Decision)
+
+knitr::kable(hypothesis_table, caption = "Unadjusted p-values at alpha = 0.05")
+```
+The table summarizes the results of the six individual hypothesis tests, consisting of three hypotheses tested separately for SBP and DBP. All p-values are unadjusted, and the decisions are based on a significance level of 0.05.
+
+For SBP, the primary BMI association and the BMI × age interaction were statistically significant, whereas the BMI × gender interaction was not. For DBP, all three hypotheses were statistically significant.
+
+These results represent the initial hypothesis testing without correction for multiple comparisons. Since six hypotheses were tested, the possibility of an increased risk of false-positive findings must be considered.
+
+## Conclusion
+In this survey-weighted analysis of US adults (n = 5,800), higher BMI was significantly associated with higher systolic and diastolic blood pressure after adjustment for age and gender. The estimated increase per BMI unit was 0.135 mmHg for SBP (95% CI: 0.058–0.213, p = 0.00252) and 0.385 mmHg for DBP (95% CI: 0.314–0.455, p < 0.001). Although both associations were statistically significant, their effect sizes were relatively small compared with the overall variability in blood pressure.
+
+Age significantly modified the association between BMI and both blood pressure outcomes. The negative BMI × age interaction coefficients indicate that the positive association between BMI and blood pressure becomes weaker with increasing age. For SBP, the association was no longer statistically detectable at 70 years, whereas for DBP it remained positive across the age groups examined.
+
+Gender did not significantly modify the BMI–SBP association. However, a significant BMI × gender interaction was observed for DBP, indicating a stronger positive association between BMI and DBP in males than in females.
+
+The sensitivity analysis using log-transformed outcomes resulted in the same hypothesis-testing decisions at the 0.05 significance level. This suggests that the main findings were relatively consistent across the two outcome scales. Nevertheless, some deviations from the regression assumptions remained, particularly for SBP.
+
+These findings should be interpreted with some limitations in mind. The analyses were based on complete cases, meaning that participants with missing BMI or blood pressure measurements were excluded. This may introduce bias if missingness is related to the variables being studied. Furthermore, the models were adjusted for age and gender only, so residual confounding by other factors cannot be excluded. Finally, because the NHANES data are cross-sectional, the observed associations cannot establish a causal relationship.
+
+The p-values reported in this part are unadjusted for multiple testing.
+
+# Multiple testing study
+
+# Machine learning application
