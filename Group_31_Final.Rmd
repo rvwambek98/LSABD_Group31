@@ -1333,4 +1333,589 @@ The p-values reported in this part are unadjusted for multiple testing.
 
 # Multiple testing study
 
+## Data and study population (Parts 3 and 4)
+
+Parts 3 and 4 use the same study population as Part 2: examined adults
+(RIDSTATR = 2) aged ≥ 20 years. Mean blood pressure is the mean of the
+oscillometric readings when at least two readings are available. The raw
+data object `nhanes` from the data exploration part is used. The codebook is
+read again as `codebook34` with the correct file encoding, because some
+labels contain special characters.
+
+Packages needed (install once in the Console, not in this file):
+`install.packages(c("ggrepel", "glmnet", "ranger"))`
+
+```{r p34-data}
+library(tidyverse)
+library(ggrepel)
+library(glmnet)
+library(ranger)
+options(digits = 15)
+
+codebook34 <- read.csv("NHANES_20212023_codebook_filtered.csv",
+                       fileEncoding = "Windows-1252", stringsAsFactors = FALSE)
+
+sbp_cols <- c("BPXOSY1", "BPXOSY2", "BPXOSY3")
+dbp_cols <- c("BPXODI1", "BPXODI2", "BPXODI3")
+
+adults <- nhanes %>%
+  filter(
+    RIDSTATR == 2,          # examined participants
+    RIDAGEYR >= 20          # adults (same population as Part 2)
+  ) %>%
+  mutate(
+    sex  = factor(RIAGENDR, levels = c(1, 2), labels = c("Male", "Female")),
+    race = factor(RIDRETH1, levels = 1:5,
+                  labels = c("Mexican American", "Other Hispanic",
+                             "Non-Hispanic White", "Non-Hispanic Black",
+                             "Other Race")),
+    SBP_n    = rowSums(!is.na(pick(all_of(sbp_cols)))),
+    DBP_n    = rowSums(!is.na(pick(all_of(dbp_cols)))),
+    SBP_mean = ifelse(SBP_n >= 2, rowMeans(pick(all_of(sbp_cols)), na.rm = TRUE), NA),
+    DBP_mean = ifelse(DBP_n >= 2, rowMeans(pick(all_of(dbp_cols)), na.rm = TRUE), NA)
+  )
+
+nrow(adults)   # 6064
+
+# folder for figures and result tables
+dir.create("results", showWarnings = FALSE)
+```
+
+
+## Study population and contrast
+Research question: which laboratory biomarkers differ between obese and
+non-obese US adults, after adjustment for age and sex? The PCA in Part 1
+showed that BMI loads together with inflammatory, lipid and glycaemic
+markers; here we test these associations formally.
+Population: examined adults aged ≥ 20 years with BMI (as in Part 2).
+Contrast: obese (BMI ≥ 30 kg/m²) versus non-obese (BMI < 30 kg/m²).
+```{r p3-data}
+p3 <- adults %>%
+  filter(!is.na(BMXBMI)) %>%          # BMI needed to define the groups
+  mutate(obese = factor(ifelse(BMXBMI >= 30, "Obese", "Non-obese"),
+                        levels = c("Non-obese", "Obese")))   # reference = non-obese
+
+nrow(p3)          # 5970
+table(p3$obese)   # Non-obese 3515, Obese 2455
+```
+## Feature selection
+Candidate features: all laboratory variables, excluding survey weights,
+comment codes, duplicated units (same value in a second unit), the
+fasting questionnaire and variables with ≤ 10 distinct values
+(categorical test results such as hepatitis serology). Two filters that
+do not use the group labels were then applied: (1) analytes with ≥ 50%
+of values below the limit of detection, and (2) features with ≥ 50%
+missing values were removed.
+```{r p3-candidates}
+# --- candidate laboratory features ---
+stem      <- trimws(sub("\\s*\\([^)]*\\)\\s*$", "", codebook34$label, perl = TRUE))
+is_dup    <- duplicated(paste(codebook34$file, stem, sep = "||"))  # 2nd unit = duplicate
+is_weight <- startsWith(codebook34$variable, "WT")
+is_comment <- grepl("\\b(?:comment|cmt|comt)\\b", codebook34$label,
+                    ignore.case = TRUE, perl = TRUE)
+
+lab_vars <- codebook34$variable[codebook34$component == "Laboratory" &
+                              !is_weight & !is_comment & !is_dup &
+                              codebook34$file != "FASTQX_L"]
+length(lab_vars)    # 184
+
+# keep continuous features: more than 10 distinct values
+n_distinct_vals <- sapply(p3[lab_vars], function(x) n_distinct(x, na.rm = TRUE))
+cont_vars <- lab_vars[n_distinct_vals > 10]
+length(cont_vars)   # 158
+```
+```{r p3-filters}
+# --- filter 1: % below the limit of detection (from the comment codes) ---
+comment_cols <- codebook34$variable[is_comment]
+dup_cols     <- codebook34$variable[is_dup & !is_weight & codebook34$file != "FASTQX_L"]
+var_list     <- codebook34$variable
+skip         <- c(comment_cols, dup_cols)
+
+lod <- map_dfr(comment_cols, function(cc) {
+  if (startsWith(cc, "BMI")) return(NULL)        # body-measure comments, not LOD
+  j <- match(cc, var_list) - 1
+  while (var_list[j] %in% skip) j <- j - 1        # measurement is just above its comment code
+  n <- sum(!is.na(p3[[cc]]))
+  if (n == 0) return(NULL)
+  tibble(feature = var_list[j],
+         pct_below_LOD = 100 * sum(p3[[cc]] == 1, na.rm = TRUE) / n)
+})
+
+high_lod  <- intersect(cont_vars, lod$feature[lod$pct_below_LOD >= 50])
+length(high_lod)    # 32
+vars_lod  <- setdiff(cont_vars, high_lod)
+
+# --- filter 2: % missing ---
+pct_missing  <- colMeans(is.na(p3[vars_lod])) * 100
+high_missing <- vars_lod[pct_missing >= 50]
+length(high_missing)   # 11
+high_missing
+
+features_tested <- setdiff(vars_lod, high_missing)
+length(features_tested)   # 115
+```
+**Feature filtering:**
+
+- 184 laboratory variables (after removing weights, comment codes, duplicated units and the fasting questionnaire)
+- − 26 with ≤ 10 distinct values → 158 continuous features
+- − 32 with ≥ 50% below the LOD
+- − 11 with ≥ 50% missing values
+- **= 115 features tested**
+
+**Result.** Of 184 candidate laboratory variables, 26 had ≤ 10 distinct
+values, 32 had ≥ 50% of values below the LOD and 11 had ≥ 50% missing
+values. In total, 115 features were tested.
+
+## Model per feature
+For each feature, a linear regression model was fitted:
+feature ~ obese + age + sex. The contrast of interest is the coefficient
+of obese (obese vs non-obese). Right-skewed, strictly positive features
+(skewness > 1) were log-transformed, so that the coefficient can be
+expressed as a percentage difference: 100 × (exp(β) − 1). To compare
+effect sizes across features with different units, a standardised
+effect (β divided by the SD of the feature) was also calculated.
+Each model uses all participants with data for that feature (complete
+cases per feature).
+```{r p3-models}
+# skewness (same formula as pandas / e1071 type 2)
+skewness <- function(x) {
+  n <- length(x); m <- mean(x)
+  g1 <- (sum((x - m)^3) / n) / (sum((x - m)^2) / n)^1.5
+  g1 * sqrt(n * (n - 1)) / (n - 2)
+}
+
+# fit one model for one feature and return the obese coefficient
+fit_one <- function(feature) {
+  d <- p3 %>%
+    select(y = all_of(feature), obese, RIDAGEYR, sex) %>%
+    drop_na()
+
+  logged <- min(d$y) > 0 && skewness(d$y) > 1     # log only skewed, positive features
+  if (logged) d$y <- log(d$y)
+
+  fit <- lm(y ~ obese + RIDAGEYR + sex, data = d)
+  cf  <- coef(summary(fit))["obeseObese", ]
+
+  tibble(
+    feature         = feature,
+    n               = nrow(d),
+    log_transformed = logged,
+    estimate        = unname(cf["Estimate"]),
+    se              = unname(cf["Std. Error"]),
+    p_value         = unname(cf["Pr(>|t|)"]),
+    std_effect      = unname(cf["Estimate"]) / sd(d$y)
+  )
+}
+
+# run it for all 115 features
+results <- map_dfr(features_tested, fit_one)
+
+nrow(results)                  # 115
+sum(results$log_transformed)   # 70
+range(results$n)               # 3008 5847
+```
+
+## Multiple testing correction
+P-values were adjusted with the Benjamini–Hochberg procedure (false
+discovery rate, FDR); features with q < 0.05 were considered
+significant. Bonferroni-adjusted p-values are shown for comparison.
+
+```{r p3-correction}
+results <- results %>%
+  mutate(
+    q_value      = p.adjust(p_value, method = "BH"),
+    p_bonferroni = p.adjust(p_value, method = "bonferroni"),
+    pct_diff     = ifelse(log_transformed, 100 * (exp(estimate) - 1), NA),
+    label        = codebook34$label[match(feature, codebook34$variable)]
+  ) %>%
+  arrange(p_value)
+
+# how many significant?
+sum(results$p_value < 0.05)        # 91  (no correction)
+sum(results$q_value < 0.05)        # 91  (BH, FDR 5%)
+sum(results$p_bonferroni < 0.05)   # 77  (Bonferroni)
+sum(results$q_value < 0.05 & results$estimate > 0)   # 50 higher in obese
+sum(results$q_value < 0.05 & results$estimate < 0)   # 41 lower in obese
+
+# top 10
+print(as.data.frame(results %>%
+  select(feature, label, n, log_transformed, estimate, pct_diff, p_value, q_value) %>%
+  head(10)))
+
+```
+**Result.** Of the 115 biomarkers tested, 91 were significantly
+associated with obesity after Benjamini–Hochberg correction (FDR 5%):
+50 were higher and 41 lower in obese adults (77 remained significant
+with Bonferroni correction). The strongest associations were found for
+hs-CRP (157.43580421046826% higher in obese adults), fasting insulin
+(108.77179367099626% higher), SHBG (27.61982938403338% lower) and HDL
+cholesterol (13.199969295666136% lower). At an FDR of 5%, we expect on
+average at most 5% of these 91 discoveries to be false positives.
+Because of the large sample size, even small differences reached
+statistical significance, so effect sizes should be considered when
+interpreting these results.
+
+## Visualisation: volcano plot
+Each point is one biomarker. The x-axis shows the standardised
+difference between obese and non-obese adults (β divided by the SD of
+the feature, so that features with different units are comparable),
+the y-axis the –log10 p-value. The dashed line marks the significance
+threshold after Benjamini–Hochberg correction (FDR 5%).
+
+```{r p3-volcano, fig.width = 7, fig.height = 5}
+volcano_data <- results %>%
+  mutate(
+    short_label = str_remove(label, "\\s*\\([^)]*\\)\\s*$"),   # remove the unit
+    group = case_when(
+      q_value >= 0.05 ~ "Not significant",
+      estimate > 0    ~ "Higher in obese",
+      TRUE            ~ "Lower in obese"
+    )
+  )
+
+# p-value that corresponds to q = 0.05 (largest p among significant features)
+p_threshold <- max(volcano_data$p_value[volcano_data$q_value < 0.05])
+p_threshold   # 0.02605058229263022
+
+volcano_plot <- ggplot(volcano_data,
+                       aes(x = std_effect, y = -log10(p_value), colour = group)) +
+  geom_point(size = 2, alpha = 0.85) +
+  geom_hline(yintercept = -log10(p_threshold), linetype = "dashed", colour = "grey50") +
+  geom_vline(xintercept = 0, colour = "grey70") +
+  geom_text_repel(data = head(volcano_data, 10),          # label the 10 smallest p-values
+                  aes(label = short_label),
+                  size = 3, show.legend = FALSE, max.overlaps = Inf) +
+  scale_colour_manual(values = c("Higher in obese" = "#C44E52",
+                                 "Lower in obese"  = "#4C72B0",
+                                 "Not significant" = "grey70")) +
+  labs(x = "Standardised difference, obese vs non-obese (SD units)",
+       y = expression(-log[10](p-value)),
+       colour = NULL) +
+  theme_classic() +
+  theme(legend.position = "top")
+
+volcano_plot
+ggsave("results/part3_volcano.png", volcano_plot, width = 7, height = 5, dpi = 300)
+```
+**Result.** The volcano plot shows a clear pattern: markers
+of inflammation (hs-CRP, white blood cell count), insulin resistance
+and glycaemia (insulin, HbA1c), and lipid metabolism (triglycerides)
+as well as uric acid were higher in obese adults, whereas SHBG, HDL
+cholesterol and albumin were lower. The largest standardised
+differences were found for insulin (0.9529386437759806 SD) and hs-CRP,
+and for SHBG (-0.5504476276651081 SD) in the opposite direction.
+24 biomarkers, including LDL cholesterol, were not significantly
+associated with obesity.
+
+## Results table
+Top 10 biomarkers (smallest p-values) with the difference between obese
+and non-obese adults and its 95% confidence interval. For log-transformed
+features the difference is expressed as a percentage; for the other
+features it is in the original unit.
+
+```{r p3-table}
+results <- results %>%
+  mutate(
+    t_crit   = qt(0.975, df = n - 4),               # n minus 4 model parameters
+    ci_low   = estimate - t_crit * se,
+    ci_high  = estimate + t_crit * se,
+    effect   = ifelse(log_transformed, pct_diff, estimate),
+    eff_low  = ifelse(log_transformed, 100 * (exp(ci_low)  - 1), ci_low),
+    eff_high = ifelse(log_transformed, 100 * (exp(ci_high) - 1), ci_high),
+    unit     = ifelse(log_transformed, "%", str_extract(label, "(?<=\\()[^()]*(?=\\)\\s*$)"))
+  )
+
+table_top10 <- results %>%
+  head(10) %>%
+  transmute(
+    Biomarker = str_remove(label, "\\s*\\([^)]*\\)\\s*$"),
+    n,
+    Difference = effect,
+    CI_low     = eff_low,
+    CI_high    = eff_high,
+    Unit       = unit,
+    q_value
+  )
+
+print(as.data.frame(table_top10))
+
+# full table with all 115 features (for the Supplementary / GitHub)
+write_csv(results, "results/part3_results.csv")
+```
+
 # Machine learning application
+
+## Data for the prediction models
+
+Outcomes: systolic and diastolic blood pressure (mean of ≥ 2 readings).
+Predictors: BMI, age, sex and race/ethnicity. Blood pressure readings are
+never used as predictors, so there is no leakage of the outcome. Only
+participants with complete data are used, so no imputation is needed.
+
+```{r p4-data}
+ml <- adults %>%
+  filter(!is.na(SBP_mean), !is.na(DBP_mean), !is.na(BMXBMI)) %>%
+  select(sbp = SBP_mean, dbp = DBP_mean, bmi = BMXBMI, age = RIDAGEYR,
+         gender = sex, race, wt = WTMEC2YR) %>%
+  droplevels()
+
+nrow(ml)   # 5800 (same analysis sample as Part 2)
+```
+
+## Training, validation and test set
+
+60% of the participants are used to train the models, 20% for validation
+and model selection, and 20% for the final evaluation on unseen data.
+`set.seed()` makes the split reproducible. The survey weights (WTMEC2YR) are
+used as case weights; this does not need the survey package.
+
+```{r p4-split}
+set.seed(123)
+
+n <- nrow(ml)
+idx_train <- sample(seq_len(n), floor(0.60 * n))
+remaining <- setdiff(seq_len(n), idx_train)
+idx_valid <- sample(remaining, floor(0.50 * length(remaining)))
+idx_test  <- setdiff(remaining, idx_valid)
+
+train <- ml[idx_train, ]
+valid <- ml[idx_valid, ]
+test  <- ml[idx_test, ]
+
+# normalise the training weights (mean 1)
+train$w <- train$wt / mean(train$wt)
+
+data.frame(
+  Dataset    = c("Training", "Validation", "Test"),
+  Samples    = c(nrow(train), nrow(valid), nrow(test)),
+  Percentage = 100 * c(nrow(train), nrow(valid), nrow(test)) / n
+)
+# expected: 3480 / 1160 / 1160
+```
+
+## Fit and compare the models
+
+Linear regression with and without BMI shows what BMI adds to the
+prediction (also with a quadratic age term). LASSO shrinks unimportant
+coefficients to zero; its penalty is chosen by 10-fold cross-validation on
+the training set. The random forest captures non-linear effects; its
+settings (mtry, minimum node size) are tuned on the validation set.
+RMSE and MAE: lower is better; R²: higher is better. The test set is only
+used for the final evaluation.
+
+```{r p4-fit}
+metrics <- function(obs, pred, w) {
+  e <- obs - pred
+  data.frame(
+    RMSE = sqrt(weighted.mean(e^2, w)),
+    MAE  = weighted.mean(abs(e), w),
+    R2   = 1 - sum(w * e^2) / sum(w * (obs - weighted.mean(obs, w))^2)
+  )
+}
+
+fit_models <- function(outcome) {
+  y <- train[[outcome]]
+  f <- reformulate(c("bmi", "age", "gender", "race"), outcome)
+
+  lm_full       <- lm(f, data = train, weights = w)
+  lm_nobmi      <- lm(update(f, . ~ . - bmi), data = train, weights = w)
+  lm_age2       <- lm(update(f, . ~ . + I(age^2)), data = train, weights = w)
+  lm_age2_nobmi <- lm(update(f, . ~ . - bmi + I(age^2)), data = train, weights = w)
+
+  # LASSO regression (penalty chosen by 10-fold CV on the training set)
+  xf  <- ~ (bmi + age + gender)^2 + I(bmi^2) + I(age^2) + race
+  xtr <- model.matrix(xf, train)[, -1]
+  xva <- model.matrix(xf, valid)[, -1]
+  xte <- model.matrix(xf, test)[, -1]
+
+  lasso <- cv.glmnet(xtr, y, weights = train$w, alpha = 1, nfolds = 10)
+
+  # random forest: tune mtry and min.node.size on the validation set
+  grid <- expand.grid(mtry = 1:3, node = c(10, 50, 100, 200))
+  grid$validation_rmse <- mapply(function(m, ns) {
+    rf_temp <- ranger(f, data = train, case.weights = train$w,
+                      mtry = m, min.node.size = ns, seed = 123)
+    metrics(valid[[outcome]], predict(rf_temp, valid)$predictions, valid$wt)$RMSE
+  }, grid$mtry, grid$node)
+
+  best <- grid[which.min(grid$validation_rmse), ]
+
+  rf <- ranger(f, data = train, case.weights = train$w,
+               mtry = best$mtry, min.node.size = best$node,
+               importance = "permutation", seed = 123)
+
+  preds_valid <- list(
+    "Linear, no BMI"        = predict(lm_nobmi, valid),
+    "Linear"                = predict(lm_full, valid),
+    "Linear + age², no BMI" = predict(lm_age2_nobmi, valid),
+    "Linear + age²"         = predict(lm_age2, valid),
+    "LASSO"                 = as.numeric(predict(lasso, xva, s = "lambda.1se")),
+    "Random forest"         = predict(rf, valid)$predictions
+  )
+
+  preds_test <- list(
+    "Linear, no BMI"        = predict(lm_nobmi, test),
+    "Linear"                = predict(lm_full, test),
+    "Linear + age², no BMI" = predict(lm_age2_nobmi, test),
+    "Linear + age²"         = predict(lm_age2, test),
+    "LASSO"                 = as.numeric(predict(lasso, xte, s = "lambda.1se")),
+    "Random forest"         = predict(rf, test)$predictions
+  )
+
+  validation_results <- bind_rows(
+    lapply(preds_valid, function(p) metrics(valid[[outcome]], p, valid$wt)),
+    .id = "model")
+
+  test_results <- bind_rows(
+    lapply(preds_test, function(p) metrics(test[[outcome]], p, test$wt)),
+    .id = "model")
+
+  list(
+    validation_results = validation_results,
+    test_results       = test_results,
+    importance         = rf$variable.importance,
+    predictions        = preds_test,
+    models             = list(lm_full = lm_full, lm_nobmi = lm_nobmi,
+                              lm_age2 = lm_age2, lm_age2_nobmi = lm_age2_nobmi,
+                              lasso = lasso, rf = rf),
+    coefficients       = list(linear = coef(lm_full),
+                              lasso  = coef(lasso, s = "lambda.1se")),
+    tuning             = grid
+  )
+}
+
+sbp_results <- fit_models("sbp")
+dbp_results <- fit_models("dbp")
+```
+
+## Model selection on the validation set
+
+The best model per outcome is the one with the lowest validation RMSE.
+
+```{r p4-validation}
+validation_performance <- bind_rows(
+  mutate(sbp_results$validation_results, outcome = "SBP"),
+  mutate(dbp_results$validation_results, outcome = "DBP")
+)
+validation_performance
+
+best_sbp <- sbp_results$validation_results %>% arrange(RMSE) %>% slice(1)
+best_dbp <- dbp_results$validation_results %>% arrange(RMSE) %>% slice(1)
+best_sbp
+best_dbp
+
+# random forest tuning results
+sbp_results$tuning
+dbp_results$tuning
+```
+
+## Final evaluation on the test set
+
+```{r p4-test}
+performance <- bind_rows(
+  mutate(sbp_results$test_results, outcome = "SBP"),
+  mutate(dbp_results$test_results, outcome = "DBP")
+)
+performance
+
+# test performance of the models selected on the validation set
+final_sbp <- sbp_results$test_results %>% filter(model == best_sbp$model)
+final_dbp <- dbp_results$test_results %>% filter(model == best_dbp$model)
+final_sbp
+final_dbp
+```
+
+```{r p4-performance-plot, fig.width = 8, fig.height = 4}
+perf_long <- performance %>%
+  pivot_longer(c(RMSE, MAE, R2), names_to = "metric", values_to = "value")
+
+performance_plot <- ggplot(perf_long,
+                           aes(x = model, y = value, fill = outcome)) +
+  geom_col(position = "dodge") +
+  coord_flip() +
+  facet_wrap(~ metric, scales = "free_x") +
+  labs(title = "Model performance on the test set",
+       x = NULL, y = NULL, fill = "Outcome") +
+  theme_minimal()
+
+performance_plot
+ggsave("results/part4_performance.png", performance_plot,
+       width = 8, height = 4, dpi = 300)
+```
+
+## Inspect the fitted models
+
+### Linear regression coefficients
+
+```{r p4-linear}
+summary(sbp_results$models$lm_full)
+summary(dbp_results$models$lm_full)
+```
+
+### LASSO coefficients
+
+```{r p4-lasso}
+sbp_results$coefficients$lasso
+dbp_results$coefficients$lasso
+```
+
+### Random forest variable importance
+
+```{r p4-importance, fig.width = 8, fig.height = 4}
+importance <- bind_rows(
+  tibble(variable = names(sbp_results$importance),
+         importance = as.numeric(sbp_results$importance), outcome = "SBP"),
+  tibble(variable = names(dbp_results$importance),
+         importance = as.numeric(dbp_results$importance), outcome = "DBP")
+)
+importance
+
+importance_plot <- ggplot(importance,
+                          aes(x = reorder(variable, importance), y = importance)) +
+  geom_col() +
+  coord_flip() +
+  facet_wrap(~ outcome, scales = "free_x") +
+  labs(title = "Random forest permutation importance",
+       x = NULL, y = "Permutation importance") +
+  theme_minimal()
+
+importance_plot
+ggsave("results/part4_importance.png", importance_plot,
+       width = 8, height = 4, dpi = 300)
+```
+
+## Predicted versus observed values (test set)
+
+```{r p4-pred-obs, fig.width = 9, fig.height = 6}
+pred_obs <- function(res, observed, name) {
+  bind_rows(lapply(names(res$predictions), function(m) {
+    data.frame(observed = observed, predicted = res$predictions[[m]], model = m)
+  })) %>% mutate(outcome = name)
+}
+
+pred_data <- bind_rows(
+  pred_obs(sbp_results, test$sbp, "SBP"),
+  pred_obs(dbp_results, test$dbp, "DBP")
+) %>%
+  filter(model %in% c("Linear", "LASSO", "Random forest"))
+
+ggplot(pred_data, aes(x = observed, y = predicted)) +
+  geom_point(alpha = 0.3) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  facet_grid(outcome ~ model, scales = "free") +
+  labs(title = "Observed versus predicted blood pressure (test set)",
+       x = "Observed (mmHg)", y = "Predicted (mmHg)") +
+  theme_minimal()
+```
+
+## Conclusion
+
+The data were split into training (60%), validation (20%) and test (20%)
+sets. Linear regression (with and without BMI), LASSO and random forest
+models were fitted on the training set; the LASSO penalty was chosen by
+cross-validation and the random forest settings on the validation set.
+The best model per outcome was selected on the validation set and evaluated
+once on the independent test set (RMSE, MAE, R²). Coefficients and random
+forest importance show which predictors contribute most. Comparing the
+models with and without BMI shows how much BMI adds to the prediction of
+systolic and diastolic blood pressure.
